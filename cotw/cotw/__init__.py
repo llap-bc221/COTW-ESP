@@ -1,1 +1,0 @@
-"""COTW Solo ESP package."""
