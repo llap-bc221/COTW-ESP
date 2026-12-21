@@ -1,0 +1,200 @@
+"""Application configuration and game memory layout defaults."""
+from __future__ import annotations
+
+import json
+import math
+import os
+import sys
+from dataclasses import asdict, dataclass, fields
+
+APP_NAME = "COTW ESP"
+APP_VERSION = "1.2"
+APP_AUTHOR = "会发光的AP"
+GAME_EXE = "theHunterCotW_F.exe"
+DEFAULT_TARGET_FPS = 60
+FRAME_RATE_OPTIONS = (60, 90, 120)
+OPACITY_FLOOR = 0.10
+FIXED_MAX_DISTANCE = 500.0
+
+MARKER_STYLES: dict[str, str] = {
+    "corners": "四角框",
+    "box": "方框",
+    "triangle": "倒三角",
+    "diamond": "菱形",
+}
+
+HERE = os.path.dirname(os.path.abspath(__file__))
+APP_DIR = (
+    os.path.dirname(sys.executable)
+    if getattr(sys, "frozen", False)
+    else os.path.dirname(HERE)
+)
+CONFIG_PATH = os.path.join(APP_DIR, "config.json")
+
+
+@dataclass
+class Config:
+    config_version: int = 21
+    max_distance: float = FIXED_MAX_DISTANCE
+    min_distance: float = 0.0
+    alpha_unscoped: float = 1.0
+    alpha_scoped: float = 0.8
+    alpha_min_distance: float = 0.25
+    show_names: bool = True
+    show_grade: bool = True
+    show_distance: bool = True
+    show_health: bool = True
+    show_birds: bool = False
+    show_corpses: bool = True
+    marker_style: str = "corners"
+    show_labels: bool = True
+    show_markers: bool = True
+    group_targets: bool = True
+    animal_realtime_limit: int = 20
+    animal_warm_limit: int = 60
+    bird_realtime_limit: int = 20
+    bird_warm_limit: int = 60
+    label_size: int = 12
+    fov_auto: bool = True
+    manual_fov: float = 60.0
+    target_fps: int = DEFAULT_TARGET_FPS
+    window_topmost: bool = False
+
+    @property
+    def frame_interval(self) -> float:
+        return 1.0 / self.target_fps
+
+    @classmethod
+    def load(cls) -> "Config":
+        cfg = cls()
+        if not os.path.exists(CONFIG_PATH):
+            cfg.save()
+            return cfg
+        try:
+            with open(CONFIG_PATH, "r", encoding="utf-8") as stream:
+                data = json.load(stream)
+            if not isinstance(data, dict):
+                raise ValueError("配置根节点必须是对象")
+        except (OSError, ValueError, TypeError) as exc:
+            print(f"配置读取失败，使用默认值：{exc}", file=sys.stderr)
+            return cfg
+
+        defaults = cls()
+        for item in fields(cls):
+            if item.name not in data:
+                continue
+            value = data[item.name]
+            default = getattr(defaults, item.name)
+            if not cls._valid_type(default, value):
+                print(
+                    f"配置项 {item.name} 类型或数值无效，使用默认值 {default!r}",
+                    file=sys.stderr,
+                )
+                continue
+            setattr(cfg, item.name, value)
+        if not isinstance(data.get("config_version"), int) or data["config_version"] < 8:
+            cfg.show_grade = True
+            cfg.show_corpses = True
+        if not isinstance(data.get("config_version"), int) or data["config_version"] < 16:
+            cfg.alpha_unscoped = 0.8
+            cfg.alpha_scoped = 0.5
+            cfg.animal_realtime_limit = 20
+            cfg.animal_warm_limit = 80
+            cfg.bird_realtime_limit = 20
+            cfg.bird_warm_limit = 120
+            cfg.window_topmost = False
+        if not isinstance(data.get("config_version"), int) or data["config_version"] < 18:
+            cfg.alpha_unscoped = 1.0
+            cfg.alpha_scoped = 0.8
+            cfg.show_birds = False
+            cfg.target_fps = DEFAULT_TARGET_FPS
+            cfg.marker_style = "corners"
+        if not isinstance(data.get("config_version"), int) or data["config_version"] < 20:
+            cfg.alpha_unscoped = 1.0
+            cfg.alpha_scoped = 0.8
+            cfg.alpha_min_distance = 0.25
+            cfg.show_birds = False
+            cfg.marker_style = "corners"
+            cfg.animal_realtime_limit = 20
+            cfg.animal_warm_limit = 60
+            cfg.bird_realtime_limit = 20
+            cfg.bird_warm_limit = 60
+            cfg.target_fps = DEFAULT_TARGET_FPS
+            cfg.window_topmost = False
+        if not isinstance(data.get("config_version"), int) or data["config_version"] < 21:
+            cfg.show_corpses = True
+        cfg.clamp()
+        return cfg
+
+    @staticmethod
+    def _valid_type(default: object, value: object) -> bool:
+        if isinstance(default, bool):
+            return isinstance(value, bool)
+        if isinstance(default, int):
+            return isinstance(value, int) and not isinstance(value, bool)
+        if isinstance(default, float):
+            return (
+                isinstance(value, (int, float))
+                and not isinstance(value, bool)
+                and math.isfinite(float(value))
+            )
+        if isinstance(default, str):
+            return isinstance(value, str)
+        return False
+
+    def clamp(self) -> None:
+        self.config_version = 21
+        self.max_distance = FIXED_MAX_DISTANCE
+        self.min_distance = min(self.max_distance, max(0.0, float(self.min_distance)))
+        self.alpha_unscoped = min(1.0, max(OPACITY_FLOOR, float(self.alpha_unscoped)))
+        self.alpha_scoped = min(1.0, max(OPACITY_FLOOR, float(self.alpha_scoped)))
+        self.alpha_min_distance = min(1.0, max(OPACITY_FLOOR, float(self.alpha_min_distance)))
+        self.label_size = min(20, max(10, int(self.label_size)))
+        self.animal_realtime_limit = min(50, max(10, int(self.animal_realtime_limit)))
+        self.animal_warm_limit = min(100, max(20, int(self.animal_warm_limit)))
+        self.bird_realtime_limit = min(100, max(10, int(self.bird_realtime_limit)))
+        self.bird_warm_limit = min(200, max(20, int(self.bird_warm_limit)))
+        self.manual_fov = min(120.0, max(20.0, float(self.manual_fov)))
+        if self.target_fps not in FRAME_RATE_OPTIONS:
+            self.target_fps = DEFAULT_TARGET_FPS
+        if self.marker_style not in MARKER_STYLES:
+            self.marker_style = "corners"
+
+    def save(self) -> None:
+        try:
+            with open(CONFIG_PATH, "w", encoding="utf-8") as stream:
+                json.dump(asdict(self), stream, indent=2, ensure_ascii=False)
+        except OSError as exc:
+            print(f"配置保存失败：{exc}", file=sys.stderr)
+
+
+DEFAULT_OFFSETS = {
+    # Live-verified against build 3413561 (2026-12-13); the first three globals
+    # moved by +0x9120 relative to the 3366163 CotwInternal layout.
+    "world_rva": 0x27CEEE8,
+    "camera_rva": 0x27F0414,
+    "view_rva": 0x27F05A4,
+    "proj_rva": 0x27F04E4,
+    "viewproj_rva": 0x27F0524,
+    "camera_block_rva": 0x27F0300,
+    "camera_block_size": 0x400,
+    "pitch_rva": 0x27F0548,
+    "pitch_sign": -1.0,
+    "world_manager": 0xB8,
+    "manager_begin": 0x28,
+    "manager_end": 0x30,
+    "entity_position": 0x148,
+    "entity_anchor_link": 0x10,
+    "entity_anchor_rva": 0x30,
+    "entity_foot_link": 0x2F8,
+    "entity_foot_rva": 0x128,
+    "entity_species": 0x28,
+    "entity_hp": 0x17C,
+    "entity_hp_max": 0x178,
+    "entity_lifecycle": 0xE0,
+    "entity_flags": 0xD4,
+    "entity_weight": 0x19C,
+    "entity_trophy": 0x1A0,
+    "species_path": 0xC0,
+    "matrix_layout": "col",
+}
