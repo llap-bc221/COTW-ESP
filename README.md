@@ -3,6 +3,22 @@
 《猎人：荒野的召唤》单人模式只读提示工具，当前版本 V1.2。  
 作者：会发光的AP
 
+## 预览
+
+主界面：
+
+<p align="center">
+  <img src="docs/preview-ui.png" width="360" alt="COTW ESP V1.2 主界面">
+</p>
+
+游戏内提示，左侧为叉角羚群，右侧为美洲平原野牛群：
+
+| 叉角羚群 | 美洲平原野牛群 |
+| --- | --- |
+| ![叉角羚群提示](docs/preview-antelope.png) | ![美洲平原野牛群提示](docs/preview-bison.png) |
+
+以上为实际运行截图。
+
 ## 使用
 
 1. 双击 `COTW ESP.exe`，不需要安装 Python。程序每 2 秒查找游戏进程，进入单人保护区后自动连接；先开工具再开游戏也会自动重试。
