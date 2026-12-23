@@ -1501,10 +1501,10 @@ class OverlayRenderTests(unittest.TestCase):
         ]
         self.assertEqual(len(_cluster_targets(far_boxes, config)), 2)
 
-    def test_targets_closer_than_128_m_do_not_group(self):
+    def test_targets_closer_than_merge_distance_do_not_group(self):
         snapshot = _demo_snapshot()
-        first = replace(snapshot.animals[0], position=(0.0, 1.0, 100.0), distance=100.0)
-        second = replace(first, address=2, position=(0.8, 1.0, 100.0), distance=100.2)
+        first = replace(snapshot.animals[0], position=(0.0, 1.0, 40.0), distance=40.0)
+        second = replace(first, address=2, position=(0.8, 1.0, 40.0), distance=40.2)
         boxes = [
             _marker_box(animal, snapshot.matrix, 1000, 500, "row")
             for animal in (first, second)

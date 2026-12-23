@@ -27,6 +27,7 @@ from cotw.config import (
     CALIBRATION_PATH,
     FRAME_RATE_OPTIONS,
     GAME_EXE,
+    LABEL_MERGE_DISTANCE_BOUNDS,
     MARKER_STYLES,
     NAME_TABLE_PATH,
     OPACITY_FLOOR,
@@ -647,6 +648,34 @@ class App:
         )
         self.bird_warm_scale.grid(row=3, column=2, sticky="ew")
         self.bird_warm_label.grid(row=3, column=3, sticky="e", padx=(8, 0))
+        ttk.Label(counts, text="标签合并距离").grid(
+            row=4, column=0, sticky="w", padx=(0, 8), pady=(4, 0)
+        )
+        self.label_merge_distance_var = tk.DoubleVar(
+            value=self.config.label_merge_distance
+        )
+        self.label_merge_distance_scale = self._bind_step_scale(
+            ttk.Scale(
+                counts,
+                from_=LABEL_MERGE_DISTANCE_BOUNDS[0],
+                to=LABEL_MERGE_DISTANCE_BOUNDS[1],
+                variable=self.label_merge_distance_var,
+                command=self._on_label_merge_distance,
+            ),
+            1.0,
+        )
+        self.label_merge_distance_scale.grid(
+            row=4, column=1, columnspan=2, sticky="ew", pady=(4, 0)
+        )
+        self.label_merge_distance_label = ttk.Label(
+            counts,
+            text=f"{self.config.label_merge_distance}m",
+            width=5,
+            anchor="e",
+        )
+        self.label_merge_distance_label.grid(
+            row=4, column=3, sticky="e", padx=(8, 0), pady=(4, 0)
+        )
         if not self.show_birds.get():
             self.bird_realtime_scale.state(["disabled"])
             self.bird_warm_scale.state(["disabled"])
@@ -976,6 +1005,7 @@ class App:
         config.show_labels = bool(self.show_labels.get())
         config.show_markers = bool(self.show_markers.get())
         config.group_targets = bool(self.group_targets.get())
+        config.label_merge_distance = int(round(self.label_merge_distance_var.get()))
         config.animal_realtime_limit = int(round(self.animal_realtime_var.get()))
         config.animal_warm_limit = int(round(self.animal_warm_var.get()))
         config.bird_realtime_limit = int(round(self.bird_realtime_var.get()))
@@ -1017,6 +1047,11 @@ class App:
         text = self._format_scale_label(value, ".0f", "")
         if text is not None:
             label.configure(text=text)
+
+    def _on_label_merge_distance(self, value: str) -> None:
+        text = self._format_scale_label(value, ".0f", "m")
+        if text is not None:
+            self.label_merge_distance_label.configure(text=text)
 
     def _on_ui_mousewheel(self, event) -> None:
         if self._ui_canvas.winfo_exists():

@@ -18,6 +18,8 @@ FRAME_RATE_OPTIONS = (60, 90, 120)
 OPACITY_FLOOR = 0.10
 RENDER_DISTANCE_BOUNDS = (100.0, 800.0)
 DEFAULT_RENDER_DISTANCE = 500.0
+LABEL_MERGE_DISTANCE_BOUNDS = (10, 100)
+DEFAULT_LABEL_MERGE_DISTANCE = 50
 SCALE_MAX_BOUNDS = (1.0, 3.0)
 DEFAULT_SCALE_MAX = 1.0
 SCALE_MIN_BOUNDS = (0.2, 1.0)
@@ -63,6 +65,7 @@ class Config:
     show_labels: bool = True
     show_markers: bool = True
     group_targets: bool = True
+    label_merge_distance: int = DEFAULT_LABEL_MERGE_DISTANCE
     animal_realtime_limit: int = 20
     animal_warm_limit: int = 60
     bird_realtime_limit: int = 20
@@ -182,6 +185,8 @@ class Config:
         low, high = SCALE_MIN_BOUNDS
         self.scale_min = min(high, max(low, float(self.scale_min)))
         self.label_size = min(20, max(10, int(self.label_size)))
+        low, high = LABEL_MERGE_DISTANCE_BOUNDS
+        self.label_merge_distance = min(high, max(low, int(self.label_merge_distance)))
         self.animal_realtime_limit = min(50, max(1, int(self.animal_realtime_limit)))
         self.animal_warm_limit = min(100, max(1, int(self.animal_warm_limit)))
         self.bird_realtime_limit = min(50, max(1, int(self.bird_realtime_limit)))

@@ -25,7 +25,6 @@ _GROUP_MERGE_PX = 64.0
 _GROUP_SPLIT_PX = 128.0
 _GROUP_MERGE_WORLD_M = 96.0
 _GROUP_SPLIT_WORLD_M = 128.0
-_GROUP_NEAR_PLAYER_DISTANCE_M = 128.0
 _GROUP_SPLIT_DELAY_SECONDS = 0.5
 _LABEL_ORDER_DELAY_SECONDS = 2.0
 
@@ -385,8 +384,8 @@ def _cluster_targets(
     for i in range(len(ordered)):
         for j in range(i + 1, len(ordered)):
             if (
-                ordered[i].animal.distance < _GROUP_NEAR_PLAYER_DISTANCE_M
-                or ordered[j].animal.distance < _GROUP_NEAR_PLAYER_DISTANCE_M
+                ordered[i].animal.distance < float(config.label_merge_distance)
+                or ordered[j].animal.distance < float(config.label_merge_distance)
             ):
                 continue
             if (
