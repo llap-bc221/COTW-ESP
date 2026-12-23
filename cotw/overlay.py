@@ -8,8 +8,10 @@ import math
 import os
 import sys
 import threading
+import time
 from dataclasses import dataclass, replace
 from functools import lru_cache
+from pathlib import Path
 
 from PIL import Image, ImageDraw, ImageFont
 
@@ -19,11 +21,13 @@ from .trophy import GRADE_COLORS, GRADE_DEFAULT, GRADES
 
 _WM_APP_UPDATE = 0x8001
 _WM_APP_HIDE = 0x8002
-_GROUP_MERGE_PX = 48.0
-_GROUP_SPLIT_PX = 80.0
-_GROUP_CONFIRM_FRAMES = 1
-_GROUP_RELEASE_FRAMES = 10
-_LABEL_HIDE_FRAMES = 10
+_GROUP_MERGE_PX = 64.0
+_GROUP_SPLIT_PX = 128.0
+_GROUP_MERGE_WORLD_M = 96.0
+_GROUP_SPLIT_WORLD_M = 128.0
+_GROUP_NEAR_PLAYER_DISTANCE_M = 128.0
+_GROUP_SPLIT_DELAY_SECONDS = 0.5
+_LABEL_ORDER_DELAY_SECONDS = 2.0
 
 user32 = ctypes.WinDLL("user32", use_last_error=True)
 gdi32 = ctypes.WinDLL("gdi32", use_last_error=True)
@@ -35,6 +39,14 @@ _FONT_CANDIDATES = (
     os.path.join(os.environ.get("WINDIR", r"C:\Windows"), "Fonts", "simhei.ttf"),
     os.path.join(os.environ.get("WINDIR", r"C:\Windows"), "Fonts", "seguisb.ttf"),
 )
+_MARKER_ASSET_DIR = Path(__file__).resolve().parent / "assets" / "markers"
+_MARKER_ASSETS = {
+    "corners": "corners-arc.png",
+    "box": "box-rounded.png",
+    "triangle": "triangle-inverted-golden.png",
+    "diamond": "diamond.png",
+    "dot": "dot.png",
+}
 
 
 @dataclass(frozen=True)
@@ -44,6 +56,7 @@ class _Target:
     top: float
     right: float
     bottom: float
+    direction: tuple[float, float, float] | None = None
 
     @property
     def cx(self) -> float:
@@ -128,53 +141,44 @@ def _font(size: int) -> ImageFont.FreeTypeFont | ImageFont.ImageFont:
 def _marker_box(
     animal, matrix, width: int, height: int, layout: str, scale: float = 1.0
 ) -> _Target | None:
-    anchor = project(matrix, animal.anchor_position or animal.position, width, height, layout)
-    if anchor is None or not (0.0 <= anchor.x <= width and 0.0 <= anchor.y <= height):
+    center = project(matrix, animal.position, width, height, layout)
+    if center is None or not (0.0 <= center.x <= width and 0.0 <= center.y <= height):
         return None
     radius = 8.0 * scale
-    return _Target(animal, anchor.x - radius, anchor.y - radius, anchor.x + radius, anchor.y + radius)
-
-
-def _draw_anchor_box(
-    draw: ImageDraw.ImageDraw,
-    box: _Target,
-    color: tuple[int, int, int],
-    alpha: int = 255,
-    scale: float = 1.0,
-) -> None:
-    ink = (color[0], color[1], color[2], alpha)
-    arm = min(4.0 * scale, box.height * 0.5)
-    width = max(1, int(round(2.0 * scale)))
-    corners = (
-        ((box.left, box.top + arm), (box.left, box.top), (box.left + arm, box.top)),
-        ((box.right - arm, box.top), (box.right, box.top), (box.right, box.top + arm)),
-        ((box.left, box.bottom - arm), (box.left, box.bottom), (box.left + arm, box.bottom)),
-        ((box.right - arm, box.bottom), (box.right, box.bottom), (box.right, box.bottom - arm)),
+    return _Target(
+        animal,
+        center.x - radius,
+        center.y - radius,
+        center.x + radius,
+        center.y + radius,
     )
-    for points in corners:
-        draw.line(points, fill=ink, width=width)
 
 
-def _draw_marker(
-    draw: ImageDraw.ImageDraw,
+@lru_cache(maxsize=8)
+def _marker_alpha(style: str) -> Image.Image:
+    filename = _MARKER_ASSETS.get(style)
+    if filename is None:
+        raise ValueError(f"未知定位框样式：{style!r}")
+    path = _MARKER_ASSET_DIR / filename
+    if not path.is_file():
+        raise FileNotFoundError(f"缺少定位框素材：{path}")
+    with Image.open(path) as source:
+        return source.convert("RGBA").getchannel("A").copy()
+
+
+@lru_cache(maxsize=4096)
+def _marker_sprite(
     style: str,
-    box: _Target,
     color: tuple[int, int, int],
-    alpha: int = 255,
-    scale: float = 1.0,
-) -> None:
-    ink = (color[0], color[1], color[2], alpha)
-    width = max(1, int(round(2.0 * scale)))
-    if style == "box":
-        draw.rectangle((box.left, box.top, box.right, box.bottom), outline=ink, width=width)
-    elif style == "triangle":
-        points = ((box.left, box.top), (box.right, box.top), (box.cx, box.bottom))
-        draw.line((*points, points[0]), fill=ink, width=width)
-    elif style == "diamond":
-        points = ((box.cx, box.top), (box.right, box.cy), (box.cx, box.bottom), (box.left, box.cy))
-        draw.line((*points, points[0]), fill=ink, width=width)
-    else:
-        _draw_anchor_box(draw, box, color, alpha, scale)
+    alpha: int,
+    size: int,
+) -> Image.Image:
+    mask = _marker_alpha(style).resize((size, size), Image.Resampling.LANCZOS)
+    if alpha < 255:
+        mask = mask.point(lambda value, opacity=alpha: (value * opacity + 127) // 255)
+    sprite = Image.new("RGBA", (size, size), (*color, 0))
+    sprite.putalpha(mask)
+    return sprite
 
 
 @lru_cache(maxsize=2048)
@@ -190,14 +194,6 @@ def _text_size(
 ) -> tuple[int, int, tuple[int, int, int, int]]:
     bbox = _text_bbox(font, text)
     return bbox[2] - bbox[0], bbox[3] - bbox[1], bbox
-
-
-def _overlaps(rect: tuple[int, int, int, int], occupied: list[tuple[int, int, int, int]], gap: int = 2) -> bool:
-    x0, y0, x1, y1 = rect
-    for ox0, oy0, ox1, oy1 in occupied:
-        if not (x1 + gap <= ox0 or ox1 + gap <= x0 or y1 + gap <= oy0 or oy1 + gap <= y0):
-            return True
-    return False
 
 
 def _quantize_alpha(alpha: int) -> int:
@@ -312,13 +308,9 @@ def _label_text(animal, config: Config) -> str:
 
 
 def _label_top(animal, matrix, width: int, height: int, layout: str, box: _Target) -> float:
-    center = project(matrix, animal.anchor_position or animal.position, width, height, layout)
+    center = project(matrix, animal.position, width, height, layout)
     if center is None:
         return box.top
-    if animal.alive and animal.foot_position is not None:
-        foot = project(matrix, animal.foot_position, width, height, layout)
-        if foot is not None and foot.y > center.y + 2.0 and abs(foot.x - center.x) < 40.0:
-            return center.y - (foot.y - center.y)
     return center.y - 24.0
 
 
@@ -326,14 +318,57 @@ def _group_identity(animal) -> str:
     return animal.species_key or animal.name
 
 
-def _cluster_targets(targets, config: Config, state: dict | None = None):
+def _direction_angle(
+    first: tuple[float, float, float],
+    second: tuple[float, float, float],
+) -> float:
+    ax, ay, az = first
+    bx, by, bz = second
+    cx = ay * bz - az * by
+    cy = az * bx - ax * bz
+    cz = ax * by - ay * bx
+    return math.atan2(
+        math.sqrt(cx * cx + cy * cy + cz * cz),
+        ax * bx + ay * by + az * bz,
+    )
+
+
+def _cluster_targets(
+    targets,
+    config: Config,
+    state: dict | None = None,
+    *,
+    now: float | None = None,
+    angular_thresholds: tuple[float, float] | None = None,
+):
+    if now is None:
+        now = time.monotonic()
     ordered = sorted(targets, key=lambda item: item.animal.distance)
+    if angular_thresholds is not None and all(
+        item.direction is not None for item in ordered
+    ):
+        merge_limit, split_limit = angular_thresholds
+
+        def closeness(first, second) -> float:
+            return _direction_angle(first.direction, second.direction)
+
+    else:
+        merge_limit = _GROUP_MERGE_PX
+        split_limit = _GROUP_SPLIT_PX
+
+        def closeness(first, second) -> float:
+            return math.hypot(
+                first.cx - second.cx,
+                first.cy - second.cy,
+            )
+
     if not config.group_targets:
         if state is not None:
             state["target_pairs"] = set()
-            state["group_merge_wait"] = {}
-            state["group_split_wait"] = {}
-            state["group_oversize_wait"] = {}
+            state["group_split_since"] = {}
+            state["group_oversize_since"] = {}
+            for legacy in ("group_merge_wait", "group_split_wait", "group_oversize_wait"):
+                state.pop(legacy, None)
         return [[item] for item in ordered]
     parents = list(range(len(ordered)))
 
@@ -344,36 +379,49 @@ def _cluster_targets(targets, config: Config, state: dict | None = None):
         return index
 
     previous_pairs = set(state.get("target_pairs", ())) if state is not None else set()
-    merge_wait = dict(state.get("group_merge_wait", {})) if state is not None else {}
-    split_wait = dict(state.get("group_split_wait", {})) if state is not None else {}
-    next_merge_wait: dict[tuple[int, int], int] = {}
-    next_split_wait: dict[tuple[int, int], int] = {}
+    present_addresses = {item.animal.address for item in ordered}
+    split_since = dict(state.get("group_split_since", {})) if state is not None else {}
+    next_split_since: dict[tuple[int, int], float] = {}
     for i in range(len(ordered)):
         for j in range(i + 1, len(ordered)):
+            if (
+                ordered[i].animal.distance < _GROUP_NEAR_PLAYER_DISTANCE_M
+                or ordered[j].animal.distance < _GROUP_NEAR_PLAYER_DISTANCE_M
+            ):
+                continue
             if (
                 _group_identity(ordered[i].animal) != _group_identity(ordered[j].animal)
                 or ordered[i].animal.alive != ordered[j].animal.alive
             ):
                 continue
             pair = tuple(sorted((ordered[i].animal.address, ordered[j].animal.address)))
-            distance = math.hypot(ordered[i].cx - ordered[j].cx, ordered[i].cy - ordered[j].cy)
+            distance = closeness(ordered[i], ordered[j])
+            world_distance = math.dist(
+                ordered[i].animal.position,
+                ordered[j].animal.position,
+            )
             grouped = False
             if state is None:
-                grouped = distance <= _GROUP_MERGE_PX
+                grouped = (
+                    distance <= merge_limit
+                    and world_distance <= _GROUP_MERGE_WORLD_M
+                )
             elif pair in previous_pairs:
-                if distance <= _GROUP_SPLIT_PX:
+                if (
+                    distance <= split_limit
+                    and world_distance <= _GROUP_SPLIT_WORLD_M
+                ):
                     grouped = True
                 else:
-                    wait = split_wait.get(pair, 0) + 1
-                    if wait < _GROUP_RELEASE_FRAMES:
+                    since = split_since.get(pair, now)
+                    if now - since < _GROUP_SPLIT_DELAY_SECONDS:
                         grouped = True
-                        next_split_wait[pair] = wait
-            elif distance <= _GROUP_MERGE_PX:
-                wait = merge_wait.get(pair, 0) + 1
-                if wait >= _GROUP_CONFIRM_FRAMES:
-                    grouped = True
-                else:
-                    next_merge_wait[pair] = wait
+                        next_split_since[pair] = since
+            elif (
+                distance <= merge_limit
+                and world_distance <= _GROUP_MERGE_WORLD_M
+            ):
+                grouped = True
             if grouped:
                 root_i, root_j = find(i), find(j)
                 if root_i != root_j:
@@ -383,8 +431,12 @@ def _cluster_targets(targets, config: Config, state: dict | None = None):
                         left = [k for k in range(len(ordered)) if find(k) == root_i]
                         right = [k for k in range(len(ordered)) if find(k) == root_j]
                         if all(
-                            math.hypot(ordered[a].cx - ordered[b].cx, ordered[a].cy - ordered[b].cy)
-                            <= _GROUP_SPLIT_PX
+                            closeness(ordered[a], ordered[b]) <= split_limit
+                            and math.dist(
+                                ordered[a].animal.position,
+                                ordered[b].animal.position,
+                            )
+                            <= _GROUP_SPLIT_WORLD_M
                             for a in left
                             for b in right
                         ):
@@ -395,32 +447,43 @@ def _cluster_targets(targets, config: Config, state: dict | None = None):
     groups = []
     for indices in clusters.values():
         groups.append([ordered[i] for i in indices])
-    oversize_wait = dict(state.get("group_oversize_wait", {})) if state is not None else {}
-    next_oversize_wait: dict[tuple[int, ...], int] = {}
+    oversize_since = dict(state.get("group_oversize_since", {})) if state is not None else {}
+    next_oversize_since: dict[tuple[int, ...], float] = {}
     final_groups: list[list[_Target]] = []
     for members in groups:
         if len(members) < 2:
             final_groups.append(members)
             continue
         max_span = max(
-            math.hypot(a.cx - b.cx, a.cy - b.cy)
+            closeness(a, b)
             for index, a in enumerate(members)
             for b in members[index + 1:]
         )
-        if max_span <= _GROUP_SPLIT_PX:
+        max_world_span = max(
+            math.dist(a.animal.position, b.animal.position)
+            for index, a in enumerate(members)
+            for b in members[index + 1:]
+        )
+        if (
+            max_span <= split_limit
+            and max_world_span <= _GROUP_SPLIT_WORLD_M
+        ):
             final_groups.append(members)
             continue
         cluster_key = tuple(sorted(item.animal.address for item in members))
-        wait = oversize_wait.get(cluster_key, 0) + 1
-        if wait < _GROUP_RELEASE_FRAMES:
-            next_oversize_wait[cluster_key] = wait
-            final_groups.append(members)
-            continue
+        if state is not None:
+            since = oversize_since.get(cluster_key, now)
+            if now - since < _GROUP_SPLIT_DELAY_SECONDS:
+                next_oversize_since[cluster_key] = since
+                final_groups.append(members)
+                continue
         compact: list[list[_Target]] = []
         for item in members:
             for subgroup in compact:
                 if all(
-                    math.hypot(item.cx - other.cx, item.cy - other.cy) <= _GROUP_SPLIT_PX
+                    closeness(item, other) <= split_limit
+                    and math.dist(item.animal.position, other.animal.position)
+                    <= _GROUP_SPLIT_WORLD_M
                     for other in subgroup
                 ):
                     subgroup.append(item)
@@ -431,16 +494,55 @@ def _cluster_targets(targets, config: Config, state: dict | None = None):
     groups = final_groups
     groups.sort(key=lambda members: min(item.animal.distance for item in members))
     if state is not None:
+        active_previous = {
+            pair
+            for pair in previous_pairs
+            if pair[0] in present_addresses and pair[1] in present_addresses
+        }
         new_pairs = set()
         for members in groups:
             addresses = sorted(item.animal.address for item in members)
             for x in range(len(addresses)):
                 for y in range(x + 1, len(addresses)):
                     new_pairs.add((addresses[x], addresses[y]))
-        state["target_pairs"] = new_pairs
-        state["group_merge_wait"] = next_merge_wait
-        state["group_split_wait"] = next_split_wait
-        state["group_oversize_wait"] = next_oversize_wait
+        state["target_pairs"] = new_pairs | (previous_pairs - active_previous)
+        state["group_split_since"] = next_split_since
+        state["group_oversize_since"] = next_oversize_since
+        for legacy in ("group_merge_wait", "group_split_wait", "group_oversize_wait"):
+            state.pop(legacy, None)
+    return groups
+
+
+def _stable_label_order(
+    groups,
+    state: dict | None,
+    now: float,
+):
+    if state is None:
+        return groups
+    current = [group[5] for group in groups]
+    current_set = set(current)
+    previous = [key for key in state.get("label_order", ()) if key in current_set]
+    if not previous:
+        state["label_order"] = current
+        state["label_reorder_since"] = None
+        return groups
+    new_keys = [key for key in current if key not in set(previous)]
+    stable = previous + new_keys
+    if stable == current:
+        state["label_order"] = current
+        state["label_reorder_since"] = None
+        return groups
+    pending_since = state.get("label_reorder_since")
+    if not isinstance(pending_since, (int, float)):
+        pending_since = now
+        state["label_reorder_since"] = now
+    if now - pending_since < _LABEL_ORDER_DELAY_SECONDS:
+        state["label_order"] = stable
+        by_key = {group[5]: group for group in groups}
+        return [by_key[key] for key in stable]
+    state["label_order"] = current
+    state["label_reorder_since"] = None
     return groups
 
 
@@ -454,10 +556,27 @@ def _label_groups(
     height: int,
     state: dict | None = None,
     timestamp: float | None = None,
+    *,
+    now: float | None = None,
+    angular_thresholds: tuple[float, float] | None = None,
+    force_single: bool = False,
 ):
     """按世界距离把同物种且同存活状态的动物合成一个定位框和计数标签。"""
+    if now is None:
+        now = time.monotonic()
     groups = []
-    for cluster in _cluster_targets(targets, config, state):
+    clusters = (
+        [[target] for target in targets]
+        if force_single
+        else _cluster_targets(
+            targets,
+            config,
+            state,
+            now=now,
+            angular_thresholds=angular_thresholds,
+        )
+    )
+    for cluster in clusters:
         members = [item.animal for item in cluster]
         if len(members) == 1:
             animal = members[0]
@@ -478,11 +597,11 @@ def _label_groups(
                 -animal.address,
             ),
         )
-        leader_box = next(item for item in cluster if item.animal.address == top.address)
-        top_box = min(cluster, key=lambda item: tops[item.animal.address])
-        top_y = tops[top_box.animal.address]
-        center_x = leader_box.cx
-        distance = min(members, key=lambda animal: animal.distance).distance
+        closest = min(members, key=lambda animal: (animal.distance, animal.address))
+        closest_box = next(item for item in cluster if item.animal.address == closest.address)
+        top_y = tops[closest.address]
+        center_x = closest_box.cx
+        distance = closest.distance
         group_text = f"{top.name if config.show_names else ''}*{len(members)}"
         details: list[str] = []
         if config.show_distance:
@@ -497,10 +616,10 @@ def _label_groups(
             _animal_color(top, config, timestamp),
             center_x,
             top_y,
-            min(members, key=lambda animal: animal.distance).address,
+            closest.address,
         ))
     groups.sort(key=lambda item: item[0])
-    return groups
+    return _stable_label_order(groups, state, now)
 
 
 def _opacity_byte(opacity: float) -> int:
@@ -566,20 +685,31 @@ def render_overlay_with_rects(
             _target_scale(animal.distance, config),
         )
         if box is not None:
-            targets.append(box)
-    occupied: list[tuple[int, int, int, int]] = []
+            direction = tuple(
+                animal.position[index] - snapshot.camera[index]
+                for index in range(3)
+            )
+            targets.append(
+                replace(box, direction=direction if any(direction) else None)
+            )
     timestamp = float(getattr(snapshot, "timestamp", 0.0))
+    now = time.monotonic()
     if config.show_markers:
         for box in sorted(targets, key=lambda item: item.animal.distance, reverse=True):
             scale = _target_scale(box.animal.distance, config)
-            alpha = _opacity_byte(_target_opacity(box.animal.distance, config, scoped))
-            _draw_marker(
-                draw,
+            alpha = _quantize_alpha(
+                _opacity_byte(_target_opacity(box.animal.distance, config, scoped))
+            )
+            size = max(1, min(64, int(round(box.width))))
+            sprite = _marker_sprite(
                 config.marker_style,
-                box,
                 _animal_color(box.animal, config, timestamp),
                 alpha,
-                scale,
+                size,
+            )
+            layer.alpha_composite(
+                sprite,
+                (int(round(box.cx - size * 0.5)), int(round(box.cy - size * 0.5))),
             )
             margin = max(3.0, 2.0 * scale)
             rect = _clip_rect(
@@ -597,14 +727,36 @@ def render_overlay_with_rects(
         box.animal.address: _label_top(box.animal, snapshot.matrix, width, height, snapshot.layout, box)
         for box in targets
     }
+    angular_thresholds = None
+    if (
+        targets
+        and snapshot.proj_y > 0.0
+        and math.isfinite(snapshot.proj_y)
+        and all(box.direction is not None for box in targets)
+    ):
+        focal = height * snapshot.proj_y
+        angular_thresholds = (
+            2.0 * math.atan(_GROUP_MERGE_PX / focal),
+            2.0 * math.atan(_GROUP_SPLIT_PX / focal),
+        )
+    force_single = False
+    if snapshot.proj_x > 0.0 and math.isfinite(snapshot.proj_x):
+        horizontal_fov = 2.0 * math.degrees(math.atan(1.0 / snapshot.proj_x))
+        force_single = horizontal_fov < 20.0
     groups = _label_groups(
-        targets, tops, config, draw, base_font, width, height, layout_state, timestamp
+        targets,
+        tops,
+        config,
+        draw,
+        base_font,
+        width,
+        height,
+        layout_state,
+        timestamp,
+        now=now,
+        angular_thresholds=angular_thresholds,
+        force_single=force_single,
     )
-    label_state = layout_state if layout_state is not None else {}
-    previous_visible = set(label_state.get("label_visible", ()))
-    blocked_counts = dict(label_state.get("label_blocked", {}))
-    next_visible: set[int] = set()
-    next_blocked: dict[int, int] = {}
     for distance, text, color, center_x, anchor_top, key in groups:
         if not text:
             continue
@@ -615,31 +767,8 @@ def render_overlay_with_rects(
         pill_w, pill_h = text_w + pad_x * 2, text_h + pad_y * 2
         x = int(round(_clamp(center_x - pill_w * 0.5, 4, max(4, width - pill_w - 4))))
         label_gap = max(2, int(round(5.0 * scale)))
-        y = int(round(anchor_top - label_gap - pill_h))
-        placed: tuple[int, int] | None = None
-        for _ in range(2):
-            if y < 4:
-                break
-            if not _overlaps((x, y, x + pill_w, y + pill_h), occupied):
-                placed = (x, y)
-                break
-            y -= pill_h + 3
-        if placed is None:
-            if key in previous_visible:
-                blocked = blocked_counts.get(key, 0) + 1
-                if blocked <= _LABEL_HIDE_FRAMES and y >= 4:
-                    placed = (x, int(round(anchor_top - label_gap - pill_h)))
-                    next_blocked[key] = blocked
-                else:
-                    next_blocked[key] = blocked
-                    continue
-            else:
-                continue
-        else:
-            blocked_counts.pop(key, None)
-        next_visible.add(key)
-        final_x, final_y = placed
-        occupied.append((final_x, final_y, final_x + pill_w, final_y + pill_h))
+        base_y = int(round(anchor_top - label_gap - pill_h))
+        final_x, final_y = x, base_y
         alpha = _opacity_byte(_target_opacity(distance, config, scoped))
         _draw_pill(
             draw,
@@ -655,9 +784,6 @@ def render_overlay_with_rects(
         rect = _clip_rect((final_x, final_y, final_x + pill_w, final_y + pill_h), width, height)
         if rect is not None:
             dirty.append(rect)
-    if layout_state is not None:
-        label_state["label_visible"] = next_visible
-        label_state["label_blocked"] = next_blocked
     return layer, dirty
 
 

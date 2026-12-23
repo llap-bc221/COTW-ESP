@@ -469,6 +469,7 @@ class App:
         self._next_draw = 0.0
         self._last_draw_error = ""
         self._saved_config = asdict(self.config)
+        self._config_save_job: str | None = None
 
         self._build_ui()
         self.root.update_idletasks()
@@ -597,18 +598,24 @@ class App:
         self.animal_realtime_var = tk.DoubleVar(value=self.config.animal_realtime_limit)
         self.animal_realtime_label = ttk.Label(counts, text=f"{self.config.animal_realtime_limit}", width=4, anchor="e")
         ttk.Label(counts, text="动物实时组").grid(row=0, column=0, sticky="w", padx=(0, 8))
-        self.animal_realtime_scale = ttk.Scale(
-            counts, from_=10, to=50, variable=self.animal_realtime_var,
-            command=lambda value: self._on_limit_scale(self.animal_realtime_label, value),
+        self.animal_realtime_scale = self._bind_step_scale(
+            ttk.Scale(
+                counts, from_=1, to=50, variable=self.animal_realtime_var,
+                command=lambda value: self._on_limit_scale(self.animal_realtime_label, value),
+            ),
+            1.0,
         )
         self.animal_realtime_scale.grid(row=0, column=1, columnspan=2, sticky="ew")
         self.animal_realtime_label.grid(row=0, column=3, sticky="e", padx=(8, 0))
         self.animal_warm_var = tk.DoubleVar(value=self.config.animal_warm_limit)
         self.animal_warm_label = ttk.Label(counts, text=f"{self.config.animal_warm_limit}", width=4, anchor="e")
         ttk.Label(counts, text="动物非实时").grid(row=1, column=0, sticky="w", padx=(0, 8))
-        self.animal_warm_scale = ttk.Scale(
-            counts, from_=20, to=100, variable=self.animal_warm_var,
-            command=lambda value: self._on_limit_scale(self.animal_warm_label, value),
+        self.animal_warm_scale = self._bind_step_scale(
+            ttk.Scale(
+                counts, from_=1, to=100, variable=self.animal_warm_var,
+                command=lambda value: self._on_limit_scale(self.animal_warm_label, value),
+            ),
+            1.0,
         )
         self.animal_warm_scale.grid(row=1, column=1, columnspan=2, sticky="ew")
         self.animal_warm_label.grid(row=1, column=3, sticky="e", padx=(8, 0))
@@ -619,18 +626,24 @@ class App:
         ttk.Label(counts, text="鸟类实时组").grid(row=2, column=1, sticky="w", padx=(0, 8))
         self.bird_realtime_var = tk.DoubleVar(value=self.config.bird_realtime_limit)
         self.bird_realtime_label = ttk.Label(counts, text=f"{self.config.bird_realtime_limit}", width=4, anchor="e")
-        self.bird_realtime_scale = ttk.Scale(
-            counts, from_=10, to=100, variable=self.bird_realtime_var,
-            command=lambda value: self._on_limit_scale(self.bird_realtime_label, value),
+        self.bird_realtime_scale = self._bind_step_scale(
+            ttk.Scale(
+                counts, from_=1, to=50, variable=self.bird_realtime_var,
+                command=lambda value: self._on_limit_scale(self.bird_realtime_label, value),
+            ),
+            1.0,
         )
         self.bird_realtime_scale.grid(row=2, column=2, sticky="ew")
         self.bird_realtime_label.grid(row=2, column=3, sticky="e", padx=(8, 0))
         self.bird_warm_var = tk.DoubleVar(value=self.config.bird_warm_limit)
         self.bird_warm_label = ttk.Label(counts, text=f"{self.config.bird_warm_limit}", width=4, anchor="e")
         ttk.Label(counts, text="鸟类非实时").grid(row=3, column=1, sticky="w", padx=(0, 8))
-        self.bird_warm_scale = ttk.Scale(
-            counts, from_=20, to=200, variable=self.bird_warm_var,
-            command=lambda value: self._on_limit_scale(self.bird_warm_label, value),
+        self.bird_warm_scale = self._bind_step_scale(
+            ttk.Scale(
+                counts, from_=1, to=100, variable=self.bird_warm_var,
+                command=lambda value: self._on_limit_scale(self.bird_warm_label, value),
+            ),
+            1.0,
         )
         self.bird_warm_scale.grid(row=3, column=2, sticky="ew")
         self.bird_warm_label.grid(row=3, column=3, sticky="e", padx=(8, 0))
@@ -645,34 +658,41 @@ class App:
             row=0, column=0, sticky="w", padx=(0, 8)
         )
         self.fps_var = tk.StringVar(value=f"{self.config.target_fps} FPS")
-        ttk.Combobox(
+        fps_combo = ttk.Combobox(
             appearance,
             textvariable=self.fps_var,
             values=[f"{rate} FPS" for rate in FRAME_RATE_OPTIONS],
             state="readonly",
             width=8,
-        ).grid(row=0, column=1, sticky="w")
+        )
+        fps_combo.bind("<MouseWheel>", self._on_combobox_mousewheel)
+        fps_combo.grid(row=0, column=1, sticky="w")
         ttk.Label(appearance, text="标记形状").grid(
             row=0, column=2, sticky="w", padx=(16, 8)
         )
         self.marker_style_var = tk.StringVar(value=MARKER_STYLES[self.config.marker_style])
-        ttk.Combobox(
+        marker_combo = ttk.Combobox(
             appearance,
             textvariable=self.marker_style_var,
             values=list(MARKER_STYLES.values()),
             state="readonly",
             width=8,
-        ).grid(row=0, column=3, sticky="w")
+        )
+        marker_combo.bind("<MouseWheel>", self._on_combobox_mousewheel)
+        marker_combo.grid(row=0, column=3, sticky="w")
         ttk.Label(appearance, text="渲染距离").grid(
             row=1, column=0, sticky="w", pady=(6, 0), padx=(0, 8)
         )
         self.max_distance_var = tk.DoubleVar(value=self.config.max_distance)
-        ttk.Scale(
-            appearance,
-            from_=RENDER_DISTANCE_BOUNDS[0],
-            to=RENDER_DISTANCE_BOUNDS[1],
-            variable=self.max_distance_var,
-            command=self._on_max_distance,
+        self._bind_step_scale(
+            ttk.Scale(
+                appearance,
+                from_=RENDER_DISTANCE_BOUNDS[0],
+                to=RENDER_DISTANCE_BOUNDS[1],
+                variable=self.max_distance_var,
+                command=self._on_max_distance,
+            ),
+            1.0,
         ).grid(row=1, column=1, columnspan=2, sticky="ew", pady=(6, 0))
         self.max_distance_label = ttk.Label(
             appearance, text=f"{self.config.max_distance:.0f}m", width=6, anchor="e"
@@ -682,12 +702,15 @@ class App:
             row=2, column=0, sticky="w", pady=(4, 0), padx=(0, 8)
         )
         self.alpha_unscoped_var = tk.DoubleVar(value=self.config.alpha_unscoped * 100.0)
-        ttk.Scale(
-            appearance,
-            from_=OPACITY_FLOOR * 100.0,
-            to=100.0,
-            variable=self.alpha_unscoped_var,
-            command=self._on_alpha_unscoped,
+        self._bind_step_scale(
+            ttk.Scale(
+                appearance,
+                from_=OPACITY_FLOOR * 100.0,
+                to=100.0,
+                variable=self.alpha_unscoped_var,
+                command=self._on_alpha_unscoped,
+            ),
+            1.0,
         ).grid(row=2, column=1, columnspan=2, sticky="ew", pady=(4, 0))
         self.alpha_unscoped_label = ttk.Label(
             appearance, text=f"{self.config.alpha_unscoped * 100:.0f}%", width=6, anchor="e"
@@ -697,12 +720,15 @@ class App:
             row=3, column=0, sticky="w", pady=(4, 0), padx=(0, 8)
         )
         self.alpha_scoped_var = tk.DoubleVar(value=self.config.alpha_scoped * 100.0)
-        ttk.Scale(
-            appearance,
-            from_=OPACITY_FLOOR * 100.0,
-            to=100.0,
-            variable=self.alpha_scoped_var,
-            command=self._on_alpha_scoped,
+        self._bind_step_scale(
+            ttk.Scale(
+                appearance,
+                from_=OPACITY_FLOOR * 100.0,
+                to=100.0,
+                variable=self.alpha_scoped_var,
+                command=self._on_alpha_scoped,
+            ),
+            1.0,
         ).grid(row=3, column=1, columnspan=2, sticky="ew", pady=(4, 0))
         self.alpha_scoped_label = ttk.Label(
             appearance, text=f"{self.config.alpha_scoped * 100:.0f}%", width=6, anchor="e"
@@ -712,12 +738,15 @@ class App:
             row=4, column=0, sticky="w", pady=(4, 0), padx=(0, 8)
         )
         self.alpha_min_var = tk.DoubleVar(value=self.config.alpha_min_distance * 100.0)
-        ttk.Scale(
-            appearance,
-            from_=OPACITY_FLOOR * 100.0,
-            to=100.0,
-            variable=self.alpha_min_var,
-            command=self._on_alpha_min,
+        self._bind_step_scale(
+            ttk.Scale(
+                appearance,
+                from_=OPACITY_FLOOR * 100.0,
+                to=100.0,
+                variable=self.alpha_min_var,
+                command=self._on_alpha_min,
+            ),
+            1.0,
         ).grid(row=4, column=1, columnspan=2, sticky="ew", pady=(4, 0))
         self.alpha_min_label = ttk.Label(
             appearance, text=f"{self.config.alpha_min_distance * 100:.0f}%", width=6, anchor="e"
@@ -727,12 +756,15 @@ class App:
             row=5, column=0, sticky="w", pady=(4, 0), padx=(0, 8)
         )
         self.scale_max_var = tk.DoubleVar(value=self.config.scale_max)
-        ttk.Scale(
-            appearance,
-            from_=SCALE_MAX_BOUNDS[0],
-            to=SCALE_MAX_BOUNDS[1],
-            variable=self.scale_max_var,
-            command=self._on_scale_max,
+        self._bind_step_scale(
+            ttk.Scale(
+                appearance,
+                from_=SCALE_MAX_BOUNDS[0],
+                to=SCALE_MAX_BOUNDS[1],
+                variable=self.scale_max_var,
+                command=self._on_scale_max,
+            ),
+            0.1,
         ).grid(row=5, column=1, columnspan=2, sticky="ew", pady=(4, 0))
         self.scale_max_label = ttk.Label(
             appearance, text=f"{self.config.scale_max:.1f}x", width=6, anchor="e"
@@ -742,12 +774,15 @@ class App:
             row=6, column=0, sticky="w", pady=(4, 0), padx=(0, 8)
         )
         self.scale_min_var = tk.DoubleVar(value=self.config.scale_min)
-        ttk.Scale(
-            appearance,
-            from_=SCALE_MIN_BOUNDS[0],
-            to=SCALE_MIN_BOUNDS[1],
-            variable=self.scale_min_var,
-            command=self._on_scale_min,
+        self._bind_step_scale(
+            ttk.Scale(
+                appearance,
+                from_=SCALE_MIN_BOUNDS[0],
+                to=SCALE_MIN_BOUNDS[1],
+                variable=self.scale_min_var,
+                command=self._on_scale_min,
+            ),
+            0.1,
         ).grid(row=6, column=1, columnspan=2, sticky="ew", pady=(4, 0))
         self.scale_min_label = ttk.Label(
             appearance, text=f"{self.config.scale_min:.1f}x", width=6, anchor="e"
@@ -778,8 +813,12 @@ class App:
         self.fov_auto_check.grid(row=0, column=0, columnspan=3, sticky="w")
         ttk.Label(fov_box, text="手动垂直 FOV").grid(row=1, column=0, sticky="w", pady=(6, 0), padx=(0, 8))
         self.manual_fov_var = tk.DoubleVar(value=self.config.manual_fov)
-        self.manual_fov_scale = ttk.Scale(
-            fov_box, from_=20, to=120, variable=self.manual_fov_var, command=self._on_manual_fov
+        self.manual_fov_scale = self._bind_step_scale(
+            ttk.Scale(
+                fov_box, from_=20, to=120, variable=self.manual_fov_var,
+                command=self._on_manual_fov,
+            ),
+            1.0,
         )
         self.manual_fov_scale.grid(row=1, column=1, sticky="ew", pady=(6, 0))
         self.manual_fov_label = ttk.Label(fov_box, text=f"{self.config.manual_fov:.0f}°", width=6, anchor="e")
@@ -825,6 +864,39 @@ class App:
             print(f"滑块读数不是有限数值：{value!r}", file=sys.stderr)
             return None
         return f"{number:{spec}}{suffix}"
+
+    def _bind_step_scale(self, scale: ttk.Scale, step: float) -> ttk.Scale:
+        scale.bind(
+            "<Button-1>",
+            lambda event, widget=scale, step=step: self._on_scale_click(
+                event, widget, step
+            ),
+        )
+        return scale
+
+    def _on_scale_click(self, event, scale: ttk.Scale, step: float) -> str | None:
+        if scale.instate(["disabled"]):
+            return "break"
+        part = scale.identify(event.x, event.y)
+        if "slider" in part:
+            return None
+        if "trough" not in part:
+            return "break"
+        low = float(scale.cget("from"))
+        high = float(scale.cget("to"))
+        current = float(scale.get())
+        try:
+            slider_x = float(scale.coords(current)[0])
+        except (tk.TclError, IndexError, TypeError, ValueError):
+            slider_x = scale.winfo_width() / 2.0
+        direction = -1.0 if event.x < slider_x else 1.0
+        step_text = f"{step:.10f}".rstrip("0").rstrip(".")
+        decimals = len(step_text.partition(".")[2])
+        value = round(current + direction * step, decimals)
+        value = min(high, max(low, value))
+        if value != current:
+            scale.set(value)
+        return "break"
 
     def _on_alpha_unscoped(self, value: str) -> None:
         text = self._format_scale_label(value, ".0f", "%")
@@ -924,7 +996,22 @@ class App:
         snapshot = asdict(config)
         if snapshot != self._saved_config:
             self._saved_config = snapshot
-            config.save()
+            self._schedule_config_save()
+
+    def _schedule_config_save(self) -> None:
+        if self._config_save_job is not None:
+            self.root.after_cancel(self._config_save_job)
+        self._config_save_job = self.root.after(10_000, self._save_config_after_delay)
+
+    def _save_config_after_delay(self) -> None:
+        self._config_save_job = None
+        self.config.save()
+
+    def _save_config_now(self) -> None:
+        if self._config_save_job is not None:
+            self.root.after_cancel(self._config_save_job)
+            self._config_save_job = None
+        self.config.save()
 
     def _on_limit_scale(self, label, value: str) -> None:
         text = self._format_scale_label(value, ".0f", "")
@@ -934,6 +1021,10 @@ class App:
     def _on_ui_mousewheel(self, event) -> None:
         if self._ui_canvas.winfo_exists():
             self._ui_canvas.yview_scroll(int(-event.delta / 120), "units")
+
+    def _on_combobox_mousewheel(self, event) -> str:
+        self._on_ui_mousewheel(event)
+        return "break"
 
     def _animate_notice(self) -> None:
         if self._closing:
@@ -1123,7 +1214,7 @@ class App:
             return
         self._closing = True
         self._sync_config()
-        self.config.save()
+        self._save_config_now()
         try:
             self.overlay.close()
         except Exception as exc:

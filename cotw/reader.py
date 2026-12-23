@@ -20,7 +20,8 @@ DEFAULT_ASPECT = 16.0 / 9.0
 SCOPE_KY_THRESHOLD = 1.8
 REALTIME_LIMIT = 20
 WARM_LIMIT = 60
-WARM_REFRESH_FRAMES = 20
+WARM_REFRESH_FRAMES = 60
+COLD_REFRESH_FRAMES = 300
 
 # Keep the last valid view/projection across mid-frame reads so a single torn
 # frame cannot collapse every marker into the centre of the screen.
@@ -116,8 +117,6 @@ class Animal:
     weight_kg: float | None = None
     trophy_score: float | None = None
     grade: str = "无"
-    anchor_position: tuple[float, float, float] | None = None
-    foot_position: tuple[float, float, float] | None = None
 
     @property
     def health_percent(self) -> float | None:
@@ -205,6 +204,21 @@ def _frame_stamp(
     return viewproj, view, projection, camera
 
 
+def _read_anchor_position(
+    pm: ProcessMemory,
+    pointer: int,
+    offsets: dict,
+) -> tuple[float, float, float] | None:
+    owner = pm.try_u64(pointer + offsets["entity_anchor_link"])
+    if owner is None or not is_user_ptr(owner):
+        return None
+    raw = pm.try_read(owner + offsets["entity_anchor_rva"], 12)
+    if raw is None or len(raw) != 12:
+        return None
+    pos = struct.unpack("<3f", raw)
+    return pos if valid_position(pos) else None
+
+
 def probe_world(
     pm: ProcessMemory,
     world_rva: int,
@@ -230,8 +244,8 @@ def probe_world(
     sample: list[str] = []
     for pointer in pointers[:16]:
         try:
-            pos = pm.f32(pointer + offsets["entity_position"], 3)
-            if not valid_position(pos):
+            pos = _read_anchor_position(pm, pointer, offsets)
+            if pos is None:
                 continue
             species = pm.try_u64(pointer + offsets["entity_species"])
             if species is None or not is_user_ptr(species):
@@ -259,8 +273,8 @@ def _parse_animal(
 ) -> Animal | None:
     offsets = offsets or DEFAULT_OFFSETS
     try:
-        pos = pm.f32(pointer + offsets["entity_position"], 3)
-        if not valid_position(pos):
+        pos = _read_anchor_position(pm, pointer, offsets)
+        if pos is None:
             return None
         species = pm.read(pointer + offsets["entity_species"], 8)
         species_ptr = struct.unpack("<Q", species)[0]
@@ -306,46 +320,6 @@ def _parse_animal(
         alive = not dead_state and (hp is None or hp > 0.0)
 
         distance = math.dist(camera, pos)
-        anchor = None
-        foot = None
-        owner = pm.try_u64(pointer + offsets["entity_anchor_link"])
-        raw_anchor = (
-            pm.try_read(owner + offsets["entity_anchor_rva"], 12)
-            if owner is not None and is_user_ptr(owner)
-            else None
-        )
-        if raw_anchor is not None and len(raw_anchor) == 12:
-            candidate = struct.unpack("<3f", raw_anchor)
-            vertical_ok = (
-                not alive
-                or info.is_bird
-                or abs(candidate[1] - pos[1]) < 20.0
-            )
-            if (
-                all(math.isfinite(v) for v in candidate)
-                and abs(candidate[0] - pos[0]) < 3.0
-                and abs(candidate[2] - pos[2]) < 3.0
-                and valid_position(candidate)
-                and vertical_ok
-            ):
-                anchor = candidate
-        if alive:
-            foot_owner = pm.try_u64(pointer + offsets["entity_foot_link"])
-            raw_foot = (
-                pm.try_read(foot_owner + offsets["entity_foot_rva"], 12)
-                if foot_owner is not None and is_user_ptr(foot_owner)
-                else None
-            )
-            if raw_foot is not None and len(raw_foot) == 12:
-                candidate = struct.unpack("<3f", raw_foot)
-                if (
-                    all(math.isfinite(v) for v in candidate)
-                    and abs(candidate[0] - pos[0]) < 3.0
-                    and abs(candidate[2] - pos[2]) < 3.0
-                    and valid_position(candidate)
-                    and (info.is_bird or abs(candidate[1] - pos[1]) < 20.0)
-                ):
-                    foot = candidate
         return Animal(
             address=pointer,
             name=info.name,
@@ -360,39 +334,8 @@ def _parse_animal(
             weight_kg=weight_kg,
             trophy_score=trophy_score,
             grade=grade_for(info.key, sex, weight_kg, trophy_score),
-            anchor_position=anchor,
-            foot_position=foot,
         )
     except (ReadError, struct.error, ValueError):
-        return None
-
-
-def _probe_entity(
-    pm: ProcessMemory,
-    pointer: int,
-    species_cache: dict,
-    offsets: dict | None = None,
-):
-    offsets = offsets or DEFAULT_OFFSETS
-    try:
-        species_ptr = pm.try_u64(pointer + offsets["entity_species"])
-        if species_ptr is None or not is_user_ptr(species_ptr):
-            return None
-        info = _read_species_info(
-            pm, species_ptr, species_cache, offsets, allow_path_name=False
-        )
-        if info is None:
-            return None
-        hp_max, hp = struct.unpack("<2f", pm.read(pointer + offsets["entity_hp_max"], 8))
-        if not (math.isfinite(hp) and math.isfinite(hp_max)) or hp_max <= 0.0:
-            hp = hp_max = None
-        elif hp < 0.0 or hp > hp_max * 1.5:
-            hp = hp_max = None
-        lifetime_raw = pm.try_read(pointer + offsets["entity_lifecycle"], 1)
-        dead_state = bool(lifetime_raw and 7 <= lifetime_raw[0] <= 9)
-        alive = not dead_state and (hp is None or hp > 0.0)
-        return info.is_bird, alive
-    except (ReadError, struct.error):
         return None
 
 
@@ -770,37 +713,31 @@ def read_snapshot(
         cache["frame"] = frame_index
         species_cache = cache.setdefault("species", {})
         known: dict[int, Animal] = cache.setdefault("animals", {})
-        type_cache: dict[int, tuple[bool, bool]] = cache.setdefault("types", {})
+        cached_known = {
+            pointer: known[pointer] for pointer in pointers if pointer in known
+        }
         scans = []
         for pointer in pointers:
-            try:
-                pos = pm.f32(pointer + offsets["entity_position"], 3)
-            except ReadError:
+            cached = cached_known.get(pointer)
+            if cached is None:
                 continue
-            if not valid_position(pos):
+            if not show_birds and cached.is_bird:
                 continue
-            cached = known.get(pointer)
-            if cached is not None:
-                is_bird, alive = cached.is_bird, cached.alive
-            else:
-                flags = type_cache.get(pointer)
-                if flags is None:
-                    flags = _probe_entity(pm, pointer, species_cache, offsets)
-                    if flags is None:
-                        continue
-                    type_cache[pointer] = flags
-                is_bird, alive = flags
-            if not show_birds and is_bird:
+            if only_alive and not cached.alive:
                 continue
-            if only_alive and not alive:
-                continue
-            aim = cached.anchor_position if cached and cached.anchor_position else pos
-            scans.append((pointer, pos, math.dist(camera, pos), _screen_distance(matrix, aim, layout), cached, is_bird))
+            pos = cached.position
+            scans.append(
+                (
+                    pointer,
+                    pos,
+                    math.dist(camera, pos),
+                    _screen_distance(matrix, pos, layout),
+                    cached,
+                    cached.is_bird,
+                )
+            )
         previous_hot = set(cache.get("hot", ()))
         previous_warm = set(cache.get("warm", ()))
-        previous_visible = set(cache.get("visible", ()))
-        current_visible = {item[0] for item in scans if item[3] is not None}
-        newly_visible = current_visible - previous_visible
         selected: list[tuple] = []
         warm_entries: list[tuple] = []
         hot_ids: set[int] = set()
@@ -857,63 +794,36 @@ def read_snapshot(
             warm_ids.update(selected_warm)
         scheduled: set[int] = set()
         if warm_entries:
-            budget = max(1, math.ceil(len(warm_entries) / WARM_REFRESH_FRAMES))
-            cursor = int(cache.get("warm_cursor", 0)) % len(warm_entries)
-            for offset in range(min(budget, len(warm_entries))):
-                scheduled.add(warm_entries[(cursor + offset) % len(warm_entries)][0])
-            cache["warm_cursor"] = (cursor + budget) % len(warm_entries)
+            credit = (
+                float(cache.get("warm_credit", 0.0))
+                + len(warm_entries) / WARM_REFRESH_FRAMES
+            )
+            budget = min(int(credit), len(warm_entries))
+            if budget:
+                cursor = int(cache.get("warm_cursor", 0)) % len(warm_entries)
+                for offset in range(budget):
+                    scheduled.add(
+                        warm_entries[(cursor + offset) % len(warm_entries)][0]
+                    )
+                cache["warm_cursor"] = (cursor + budget) % len(warm_entries)
+            cache["warm_credit"] = credit - budget
         else:
             cache["warm_cursor"] = 0
+            cache["warm_credit"] = 0.0
         cache["hot"] = hot_ids
         cache["warm"] = warm_ids
-        cache["visible"] = current_visible
-        fresh_cache: dict[int, Animal] = {}
-        now = time.monotonic()
-        anchor_cache: dict[int, tuple] = cache.setdefault("anchors", {})
-        foot_cache: dict[int, tuple] = cache.setdefault("feet", {})
+        next_known: dict[int, Animal] = dict(cached_known)
         for pointer, pos, distance, _center, cached, _is_bird in selected:
             is_hot = pointer in hot_ids
             refresh_warm = pointer in scheduled
-            if is_hot or cached is None or refresh_warm or pointer in newly_visible:
+            if is_hot or refresh_warm:
                 animal = _parse_animal(pm, pointer, camera, species_cache, offsets)
                 if animal is None:
+                    next_known.pop(pointer, None)
                     continue
-                type_cache[pointer] = (animal.is_bird, animal.alive)
-                if animal.alive:
-                    anchor_entry = anchor_cache.get(pointer)
-                    if animal.anchor_position is not None:
-                        anchor_cache[pointer] = (now, animal.position, animal.anchor_position)
-                    elif (
-                        anchor_entry is not None
-                        and now - anchor_entry[0] <= 0.2
-                        and math.dist(anchor_entry[1], animal.position) <= 0.5
-                    ):
-                        animal = replace(animal, anchor_position=anchor_entry[2])
-                    else:
-                        anchor_cache.pop(pointer, None)
-                    foot_entry = foot_cache.get(pointer)
-                    if animal.foot_position is not None:
-                        foot_cache[pointer] = (now, animal.position, animal.foot_position)
-                    elif (
-                        foot_entry is not None
-                        and now - foot_entry[0] <= 0.2
-                        and math.dist(foot_entry[1], animal.position) <= 0.5
-                    ):
-                        animal = replace(animal, foot_position=foot_entry[2])
-                    else:
-                        foot_cache.pop(pointer, None)
             else:
-                if (
-                    cached.alive
-                    and (cached.anchor_position is not None or cached.foot_position is not None)
-                    and math.dist(cached.position, pos) > 0.5
-                ):
-                    animal = replace(
-                        cached, position=pos, distance=distance, anchor_position=None, foot_position=None
-                    )
-                else:
-                    animal = replace(cached, position=pos, distance=distance)
-            fresh_cache[pointer] = animal
+                animal = replace(cached, distance=distance)
+            next_known[pointer] = animal
             if animal.distance > max_distance or animal.distance < 0.0:
                 continue
             if only_alive and not animal.alive:
@@ -921,27 +831,32 @@ def read_snapshot(
             if not show_birds and animal.is_bird:
                 continue
             animals.append(animal)
-        for pointer, pos, distance, _center, cached, _is_bird in scans:
-            if pointer in fresh_cache or cached is None:
+        selected_ids = hot_ids | warm_ids
+        cold_candidates = []
+        for pointer in pointers:
+            if pointer in selected_ids:
                 continue
-            if (
-                cached.alive
-                and (cached.anchor_position is not None or cached.foot_position is not None)
-                and math.dist(cached.position, pos) > 0.5
-            ):
-                fresh_cache[pointer] = replace(
-                    cached, position=pos, distance=distance, anchor_position=None, foot_position=None
-                )
-            else:
-                fresh_cache[pointer] = replace(cached, position=pos, distance=distance)
-        cache["animals"] = fresh_cache
-        selected_ids = {item[0] for item in selected}
-        for pointer in list(anchor_cache):
-            if pointer not in selected_ids:
-                del anchor_cache[pointer]
-        for pointer in list(foot_cache):
-            if pointer not in selected_ids:
-                del foot_cache[pointer]
+            cached = cached_known.get(pointer)
+            if cached is not None:
+                if not show_birds and cached.is_bird:
+                    continue
+                if only_alive and not cached.alive:
+                    continue
+            cold_candidates.append(pointer)
+        if cold_candidates:
+            budget = max(1, math.ceil(len(cold_candidates) / COLD_REFRESH_FRAMES))
+            cursor = int(cache.get("cold_cursor", 0)) % len(cold_candidates)
+            for offset in range(min(budget, len(cold_candidates))):
+                pointer = cold_candidates[(cursor + offset) % len(cold_candidates)]
+                animal = _parse_animal(pm, pointer, camera, species_cache, offsets)
+                if animal is None:
+                    next_known.pop(pointer, None)
+                else:
+                    next_known[pointer] = animal
+            cache["cold_cursor"] = (cursor + budget) % len(cold_candidates)
+        else:
+            cache["cold_cursor"] = 0
+        cache["animals"] = next_known
 
     try:
         world_after = pm.u64(pm.base + offsets["world_rva"])

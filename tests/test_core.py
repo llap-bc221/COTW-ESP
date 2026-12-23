@@ -123,6 +123,12 @@ def q(value: int) -> bytes:
     return struct.pack("<Q", value)
 
 
+def plant_anchor(pm, entity: int, position: tuple[float, float, float]) -> None:
+    owner = 0x300000000 + (entity & 0xFFFFFF)
+    pm.add(entity + DEFAULT_OFFSETS["entity_anchor_link"], q(owner))
+    pm.add(owner + DEFAULT_OFFSETS["entity_anchor_rva"], struct.pack("<3f", *position))
+
+
 class SpeciesTests(unittest.TestCase):
     def test_common_path(self):
         name, sex, bird = parse_species(b"animals/whitetail_deer/whitetail_deer_male\x00")
@@ -452,7 +458,7 @@ class ReaderTests(unittest.TestCase):
         pm.add(world + 0xB8, q(manager))
         pm.add(manager + 0x28, q(begin) + q(begin + 8))
         pm.add(begin, q(entity))
-        pm.add(entity + 0x148, struct.pack("<3f", 100.0, 20.0, -50.0))
+        plant_anchor(pm, entity, (100.0, 20.0, -50.0))
         pm.add(entity + 0x28, q(species))
         pm.add(species + 0xC0, q(path))
         pm.add(path, b"animals/mule_deer/mule_deer_male\x00" + b"\x00" * 160)
@@ -475,7 +481,7 @@ class ReaderTests(unittest.TestCase):
         pm.add(world + 0xB8, q(manager))
         pm.add(manager + 0x28, q(begin) + q(begin + 8))
         pm.add(begin, q(entity))
-        pm.add(entity + 0x148, struct.pack("<3f", 100.0, 20.0, -50.0))
+        plant_anchor(pm, entity, (100.0, 20.0, -50.0))
         pm.add(entity + 0x28, q(species))
         pm.add(species + 0xC0, q(path))
         pm.add(species + 0x08, struct.pack("<I", 0xDEADBEEF))
@@ -539,7 +545,7 @@ class ScanTests(unittest.TestCase):
         pm.add(world + 0xB8, q(manager))
         pm.add(manager + 0x28, q(begin) + q(begin + 8))
         pm.add(begin, q(entity))
-        pm.add(entity + 0x148, struct.pack("<3f", 100.0, 20.0, -50.0))
+        plant_anchor(pm, entity, (100.0, 20.0, -50.0))
         pm.add(entity + 0x28, q(species))
         pm.add(species + 0xC0, q(path))
         pm.add(path, b"animals/mule_deer/mule_deer_male\x00" + b"\x00" * 160)
@@ -642,12 +648,13 @@ class ReaderDataTests(unittest.TestCase):
         weight: float,
         score: float,
         name_hash: int | None = None,
+        position: tuple[float, float, float] = (0.0, 1.0, 20.0),
     ):
         pm = FakeProcess()
         entity = 0x200003000
         species = 0x200004000
         path_address = 0x200005000
-        pm.add(entity + 0x148, struct.pack("<3f", 0.0, 1.0, 20.0))
+        plant_anchor(pm, entity, position)
         pm.add(entity + 0x28, q(species))
         pm.add(species + 0xC0, q(path_address))
         pm.add(path_address, path.ljust(160, b"\x00")[:160])
@@ -661,6 +668,19 @@ class ReaderDataTests(unittest.TestCase):
         pm.add(entity + 0xE0, b"\x00")
         pm.add(entity + 0x19C, struct.pack("<2f", weight, score))
         return pm, entity
+
+    def test_high_bird_anchor_is_used_without_vertical_limit(self):
+        pm, entity = self._animal_process(
+            b"birds/canada_goose/canada_goose\x00",
+            flags=2,
+            weight=4.5,
+            score=0.0,
+            position=(0.4, 94.0, 20.2),
+        )
+        animal = _parse_animal(pm, entity, (0.0, 0.0, 0.0))
+        self.assertIsNotNone(animal)
+        self.assertTrue(animal.is_bird)
+        self.assertAlmostEqual(animal.position[1], 94.0, places=3)
 
     def test_reads_chinese_name_sex_weight_score_and_grade(self):
         pm, entity = self._animal_process(
@@ -689,7 +709,7 @@ class ReaderDataTests(unittest.TestCase):
         pm = FakeProcess()
         entity = 0x200003000
         species = 0x200004000
-        pm.add(entity + 0x148, struct.pack("<3f", 0.0, 1.0, 20.0))
+        plant_anchor(pm, entity, (0.0, 1.0, 20.0))
         pm.add(entity + 0x28, q(species))
         pm.add(
             species + DEFAULT_OFFSETS["species_name_hash"],
@@ -743,46 +763,6 @@ class ReaderDataTests(unittest.TestCase):
 
         pm.read = failing_read
         self.assertIsNone(_parse_animal(pm, entity, (0.0, 0.0, 0.0)))
-
-    def test_flying_bird_keeps_high_model_anchor(self):
-        pm, entity = self._animal_process(
-            b"birds/canada_goose/canada_goose\x00", flags=2, weight=4.5, score=0.0
-        )
-        anchor = 0x200006000
-        pm.add(entity + 0x10, q(anchor))
-        pm.add(anchor + 0x30, struct.pack("<3f", 0.4, 94.0, 20.2))
-        animal = _parse_animal(pm, entity, (0.0, 0.0, 0.0))
-        self.assertIsNotNone(animal)
-        self.assertTrue(animal.is_bird)
-        self.assertIsNotNone(animal.anchor_position)
-        self.assertAlmostEqual(animal.anchor_position[1], 94.0, places=3)
-
-    def test_dead_animal_uses_model_anchor_above_ground_position(self):
-        pm, entity = self._animal_process(
-            b"animals/roe_deer/roe_deer\x00", flags=2, weight=20.0, score=0.0
-        )
-        pm.chunks = [(address, data) for address, data in pm.chunks if address != entity + 0xE0]
-        pm.add(entity + 0xE0, b"\x08")
-        anchor = 0x200007000
-        pm.add(entity + 0x10, q(anchor))
-        pm.add(anchor + 0x30, struct.pack("<3f", 0.1, 3.55, 20.2))
-        animal = _parse_animal(pm, entity, (0.0, 0.0, 0.0))
-        self.assertIsNotNone(animal)
-        self.assertFalse(animal.alive)
-        self.assertIsNotNone(animal.anchor_position)
-        self.assertAlmostEqual(animal.anchor_position[1], 3.55, places=3)
-
-    def test_live_non_bird_rejects_far_vertical_anchor(self):
-        pm, entity = self._animal_process(
-            b"animals/whitetail_deer/whitetail_deer_male\x00", flags=0, weight=70.0, score=200.0
-        )
-        anchor = 0x200008000
-        pm.add(entity + 0x10, q(anchor))
-        pm.add(anchor + 0x30, struct.pack("<3f", 0.1, 40.0, 20.2))
-        animal = _parse_animal(pm, entity, (0.0, 0.0, 0.0))
-        self.assertIsNotNone(animal)
-        self.assertTrue(animal.alive)
-        self.assertIsNone(animal.anchor_position)
 
     def test_species_hash_name_wins_over_ragdoll_path(self):
         raw = (
@@ -1014,7 +994,7 @@ class SnapshotConsistencyTests(unittest.TestCase):
         pm.add(world + DEFAULT_OFFSETS["world_manager"], q(manager))
         pm.add(manager + 0x28, q(begin) + q(begin + 8))
         pm.add(begin, q(entity))
-        pm.add(entity + DEFAULT_OFFSETS["entity_position"], struct.pack("<3f", 0.0, 1.0, 20.0))
+        plant_anchor(pm, entity, (0.0, 1.0, 20.0))
         pm.add(entity + DEFAULT_OFFSETS["entity_species"], q(species))
         pm.add(species + DEFAULT_OFFSETS["species_path"], q(path))
         pm.add(path, b"animals/whitetail_deer/whitetail_deer_male\x00".ljust(160, b"\x00"))
@@ -1042,7 +1022,7 @@ class SnapshotConsistencyTests(unittest.TestCase):
 
         def moving_read(address, size):
             data = original_read(address, size)
-            if address == entity + DEFAULT_OFFSETS["entity_position"] and not changed[0]:
+            if address == entity + DEFAULT_OFFSETS["entity_anchor_link"] and not changed[0]:
                 changed[0] = True
                 pm.chunks = [
                     (chunk_address, bytes([chunk[0] ^ 1]) + chunk[1:] if chunk_address == target_address else chunk)
@@ -1164,7 +1144,7 @@ class ConfigTests(unittest.TestCase):
                 )
             with patch("cotw.config.CONFIG_PATH", path):
                 cfg = Config.load()
-            self.assertEqual(cfg.config_version, 23)
+            self.assertEqual(cfg.config_version, 24)
             self.assertAlmostEqual(cfg.alpha_unscoped, 1.0)
             self.assertAlmostEqual(cfg.alpha_scoped, 0.8)
             self.assertAlmostEqual(cfg.alpha_min_distance, 0.40)
@@ -1182,9 +1162,9 @@ class ConfigTests(unittest.TestCase):
             self.assertTrue(cfg.group_targets)
             self.assertFalse(hasattr(cfg, "declutter"))
             self.assertFalse(hasattr(cfg, "max_edge_markers"))
-            self.assertAlmostEqual(cfg.max_distance, 400.0)
-            self.assertAlmostEqual(cfg.scale_max, 1.5)
-            self.assertAlmostEqual(cfg.scale_min, 0.8)
+            self.assertAlmostEqual(cfg.max_distance, 500.0)
+            self.assertAlmostEqual(cfg.scale_max, 1.0)
+            self.assertAlmostEqual(cfg.scale_min, 0.6186379928315413)
 
     def test_load_creates_default_config_when_missing(self):
         with tempfile.TemporaryDirectory() as directory:
@@ -1192,7 +1172,7 @@ class ConfigTests(unittest.TestCase):
             with patch("cotw.config.CONFIG_PATH", path):
                 cfg = Config.load()
             self.assertTrue(os.path.exists(path))
-            self.assertEqual(cfg.config_version, 23)
+            self.assertEqual(cfg.config_version, 24)
             self.assertTrue(cfg.show_corpses)
 
     def test_version_22_config_migrates_prompt_style_defaults(self):
@@ -1206,13 +1186,13 @@ class ConfigTests(unittest.TestCase):
                 )
             with patch("cotw.config.CONFIG_PATH", path):
                 cfg = Config.load()
-            self.assertEqual(cfg.config_version, 23)
-            self.assertAlmostEqual(cfg.max_distance, 400.0)
+            self.assertEqual(cfg.config_version, 24)
+            self.assertAlmostEqual(cfg.max_distance, 500.0)
             self.assertAlmostEqual(cfg.alpha_unscoped, 1.0)
             self.assertAlmostEqual(cfg.alpha_scoped, 0.8)
             self.assertAlmostEqual(cfg.alpha_min_distance, 0.40)
-            self.assertAlmostEqual(cfg.scale_max, 1.5)
-            self.assertAlmostEqual(cfg.scale_min, 0.8)
+            self.assertAlmostEqual(cfg.scale_max, 1.0)
+            self.assertAlmostEqual(cfg.scale_min, 0.6186379928315413)
 
     def test_save_round_trip_and_clamp(self):
         with tempfile.TemporaryDirectory() as directory:
@@ -1277,7 +1257,7 @@ class ConfigTests(unittest.TestCase):
             self.assertFalse(cfg.window_topmost)
             self.assertAlmostEqual(cfg.manual_fov, 60.0)
             self.assertTrue(cfg.show_names)
-            self.assertAlmostEqual(cfg.max_distance, 400.0)
+            self.assertAlmostEqual(cfg.max_distance, 500.0)
             self.assertFalse(hasattr(cfg, "compass_labels"))
             self.assertEqual(cfg.label_size, 16)
 
@@ -1390,7 +1370,7 @@ class OverlayRenderTests(unittest.TestCase):
         self.assertGreater(near_alpha, far_alpha)
         self.assertGreaterEqual(far_alpha, 50)
 
-    def test_marker_scales_around_projected_anchor(self):
+    def test_marker_scales_around_projected_position(self):
         snapshot = _demo_snapshot()
         animal = snapshot.animals[0]
         position = (0.0, 1.0, 20.0)
@@ -1405,6 +1385,21 @@ class OverlayRenderTests(unittest.TestCase):
                 self.assertAlmostEqual(box.cy, anchor.y, places=5)
                 self.assertAlmostEqual(box.width, base.width * scale, places=5)
                 self.assertAlmostEqual(box.height, base.height * scale, places=5)
+
+    def test_bird_and_dead_markers_use_model_position(self):
+        snapshot = _demo_snapshot()
+        animal = snapshot.animals[0]
+        center = project(snapshot.matrix, animal.position, 1000, 500, "row")
+        self.assertIsNotNone(center)
+        for variant in (
+            replace(animal, is_bird=True),
+            replace(animal, alive=False),
+        ):
+            with self.subTest(variant=variant):
+                box = _marker_box(variant, snapshot.matrix, 1000, 500, "row")
+                self.assertIsNotNone(box)
+                self.assertAlmostEqual(box.cx, center.x, places=5)
+                self.assertAlmostEqual(box.cy, center.y, places=5)
 
     def test_labels_and_markers_shrink_with_distance(self):
         snapshot = _demo_snapshot()
@@ -1458,8 +1453,8 @@ class OverlayRenderTests(unittest.TestCase):
 
     def test_same_species_overlapping_labels_group_with_count_and_best_color(self):
         snapshot = _demo_snapshot()
-        first = snapshot.animals[0]
-        second = replace(first, address=2, position=(0.8, 1.0, 20.0), distance=20.2, grade="银")
+        first = replace(snapshot.animals[0], position=(0.0, 1.0, 200.0), distance=200.0)
+        second = replace(first, address=2, position=(0.8, 1.0, 200.0), distance=200.2, grade="银")
         config = Config(show_names=True, show_distance=False, show_health=False)
         boxes = [
             _marker_box(animal, snapshot.matrix, 1000, 500, "row")
@@ -1482,7 +1477,7 @@ class OverlayRenderTests(unittest.TestCase):
             1000,
             500,
         )
-        self.assertEqual(with_distance[0][1], "白尾鹿*2\n20m")
+        self.assertEqual(with_distance[0][1], "白尾鹿*2\n200m")
         separate_config = replace(config, group_targets=False)
         separate = _label_groups(
             boxes, tops, separate_config, ImageDraw.Draw(image), _font(config.label_size), 1000, 500
@@ -1491,9 +1486,9 @@ class OverlayRenderTests(unittest.TestCase):
 
     def test_target_grouping_uses_screen_distance_threshold(self):
         snapshot = _demo_snapshot()
-        first = snapshot.animals[0]
-        near = replace(first, address=2, position=(1.0, 1.0, 20.0), distance=20.0)
-        far = replace(first, address=3, position=(20.0, 1.0, 20.0), distance=28.3)
+        first = replace(snapshot.animals[0], position=(0.0, 1.0, 200.0), distance=200.0)
+        near = replace(first, address=2, position=(1.0, 1.0, 200.0), distance=200.0)
+        far = replace(first, address=3, position=(80.0, 1.0, 200.0), distance=215.4)
         config = Config()
         close_boxes = [
             _marker_box(animal, snapshot.matrix, 1000, 500, "row")
@@ -1505,6 +1500,130 @@ class OverlayRenderTests(unittest.TestCase):
             for animal in (first, far)
         ]
         self.assertEqual(len(_cluster_targets(far_boxes, config)), 2)
+
+    def test_targets_closer_than_128_m_do_not_group(self):
+        snapshot = _demo_snapshot()
+        first = replace(snapshot.animals[0], position=(0.0, 1.0, 100.0), distance=100.0)
+        second = replace(first, address=2, position=(0.8, 1.0, 100.0), distance=100.2)
+        boxes = [
+            _marker_box(animal, snapshot.matrix, 1000, 500, "row")
+            for animal in (first, second)
+        ]
+        self.assertEqual(len(_cluster_targets(boxes, Config())), 2)
+
+    def test_target_grouping_separates_by_world_distance(self):
+        snapshot = _demo_snapshot()
+        first = snapshot.animals[0]
+        near = replace(
+            first,
+            position=(0.0, 1.0, 150.0),
+            distance=150.0,
+        )
+        far = replace(
+            first,
+            address=2,
+            position=(0.0, 1.0, 350.0),
+            distance=350.0,
+        )
+        near_box = _marker_box(near, snapshot.matrix, 1000, 500, "row")
+        far_box = _marker_box(far, snapshot.matrix, 1000, 500, "row")
+        self.assertLess(
+            math.hypot(near_box.cx - far_box.cx, near_box.cy - far_box.cy),
+            48.0,
+        )
+        self.assertEqual(len(_cluster_targets([near_box, far_box], Config())), 2)
+
+    def test_target_group_split_waits_half_second(self):
+        snapshot = _demo_snapshot()
+        first = replace(snapshot.animals[0], position=(0.0, 1.0, 200.0), distance=200.0)
+        near = replace(first, address=2, position=(0.8, 1.0, 200.0), distance=200.2)
+        far = replace(near, position=(80.0, 1.0, 200.0), distance=215.4)
+        config = Config()
+        close_boxes = [
+            _marker_box(animal, snapshot.matrix, 1000, 500, "row")
+            for animal in (first, near)
+        ]
+        far_boxes = [
+            _marker_box(animal, snapshot.matrix, 1000, 500, "row")
+            for animal in (first, far)
+        ]
+        state = {}
+        self.assertEqual(len(_cluster_targets(close_boxes, config, state, now=0.0)), 1)
+        self.assertEqual(len(_cluster_targets(far_boxes, config, state, now=0.2)), 1)
+        self.assertEqual(len(_cluster_targets(far_boxes, config, state, now=0.69)), 1)
+        self.assertEqual(len(_cluster_targets(far_boxes, config, state, now=0.71)), 2)
+
+    def test_label_distance_order_change_waits_two_seconds(self):
+        snapshot = _demo_snapshot()
+        first = snapshot.animals[0]
+        second = replace(
+            first,
+            address=2,
+            position=(-12.0, 1.0, 20.0),
+            distance=45.0,
+        )
+        config = Config(
+            group_targets=False,
+            show_names=True,
+            show_distance=False,
+            show_health=False,
+        )
+        image = Image.new("RGBA", (1000, 500), (0, 0, 0, 0))
+        draw = ImageDraw.Draw(image)
+
+        def groups_for(first_animal, second_animal, now):
+            boxes = [
+                _marker_box(animal, snapshot.matrix, 1000, 500, "row")
+                for animal in (first_animal, second_animal)
+            ]
+            tops = {box.animal.address: box.top for box in boxes}
+            groups = _label_groups(
+                boxes,
+                tops,
+                config,
+                draw,
+                _font(config.label_size),
+                1000,
+                500,
+                state,
+                now=now,
+            )
+            return [group[5] for group in groups]
+
+        state = {}
+        initial = groups_for(first, second, 0.0)
+        self.assertEqual(initial, [first.address, second.address])
+        swapped_first = replace(first, distance=60.0)
+        swapped_second = replace(second, distance=10.0)
+        pending = groups_for(swapped_first, swapped_second, 0.5)
+        self.assertEqual(pending, initial)
+        applied = groups_for(swapped_first, swapped_second, 2.6)
+        self.assertEqual(applied, [second.address, first.address])
+
+    def test_more_than_two_labels_stack_in_same_direction(self):
+        snapshot = _demo_snapshot()
+        base = snapshot.animals[0]
+        animals = tuple(
+            replace(
+                base,
+                address=index,
+                name="藏狐",
+                species_key=f"species_{index}",
+                position=(0.0, 1.0, 20.0),
+                distance=20.0,
+            )
+            for index in (1, 2, 3)
+        )
+        snapshot = replace(snapshot, animals=animals)
+        config = Config(
+            show_names=True,
+            show_distance=False,
+            show_health=False,
+            show_markers=False,
+        )
+        with patch("cotw.overlay._draw_pill") as draw_pill:
+            render_overlay_with_rects(snapshot, config, 1000, 500, layout_state={})
+        self.assertEqual(draw_pill.call_count, 3)
 
     def test_living_and_dead_same_species_never_group_together(self):
         snapshot = _demo_snapshot()
@@ -1547,10 +1666,15 @@ class OverlayRenderTests(unittest.TestCase):
     def test_dead_group_label_keeps_zero_health(self):
         snapshot = _demo_snapshot()
         first = replace(
-            snapshot.animals[0], alive=False, hp=0.0, hp_max=100.0
+            snapshot.animals[0],
+            alive=False,
+            hp=0.0,
+            hp_max=100.0,
+            position=(0.0, 1.0, 200.0),
+            distance=200.0,
         )
         second = replace(
-            first, address=2, position=(0.8, 1.0, 20.0), distance=20.2
+            first, address=2, position=(0.8, 1.0, 200.0), distance=200.2
         )
         config = Config(show_distance=False, show_health=True)
         boxes = [

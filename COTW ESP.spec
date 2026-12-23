@@ -4,7 +4,10 @@ a = Analysis(
     ['main.py'],
     pathex=[],
     binaries=[],
-    datas=[('cotw/species_hash_names.tsv', 'cotw')],
+    datas=[
+        ('cotw/species_hash_names.tsv', 'cotw'),
+        ('cotw/assets/markers', 'cotw/assets/markers'),
+    ],
     hiddenimports=[],
     hookspath=[],
     hooksconfig={},

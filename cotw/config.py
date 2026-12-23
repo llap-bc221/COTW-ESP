@@ -8,7 +8,7 @@ import sys
 from dataclasses import asdict, dataclass, fields
 
 APP_NAME = "COTW ESP"
-APP_VERSION = "1.6"
+APP_VERSION = "1.8"
 APP_AUTHOR = "会发光的AP"
 GAME_EXE = "theHunterCotW_F.exe"
 BUILTIN_GAME_VERSION = "3413561"
@@ -17,17 +17,18 @@ DEFAULT_TARGET_FPS = 60
 FRAME_RATE_OPTIONS = (60, 90, 120)
 OPACITY_FLOOR = 0.10
 RENDER_DISTANCE_BOUNDS = (100.0, 800.0)
-DEFAULT_RENDER_DISTANCE = 400.0
+DEFAULT_RENDER_DISTANCE = 500.0
 SCALE_MAX_BOUNDS = (1.0, 3.0)
-DEFAULT_SCALE_MAX = 1.5
+DEFAULT_SCALE_MAX = 1.0
 SCALE_MIN_BOUNDS = (0.2, 1.0)
-DEFAULT_SCALE_MIN = 0.8
+DEFAULT_SCALE_MIN = 0.6186379928315413
 
 MARKER_STYLES: dict[str, str] = {
     "corners": "四角框",
     "box": "方框",
     "triangle": "倒三角",
     "diamond": "菱形",
+    "dot": "圆点",
 }
 
 HERE = os.path.dirname(os.path.abspath(__file__))
@@ -44,7 +45,7 @@ UNKNOWN_SPECIES_LOG_PATH = os.path.join(APP_DIR, "unknown_species.log")
 
 @dataclass
 class Config:
-    config_version: int = 23
+    config_version: int = 24
     max_distance: float = DEFAULT_RENDER_DISTANCE
     min_distance: float = 0.0
     alpha_unscoped: float = 1.0
@@ -146,6 +147,9 @@ class Config:
             cfg.alpha_min_distance = 0.40
             cfg.scale_max = DEFAULT_SCALE_MAX
             cfg.scale_min = DEFAULT_SCALE_MIN
+        if not isinstance(data.get("config_version"), int) or data["config_version"] < 24:
+            cfg.scale_max = DEFAULT_SCALE_MAX
+            cfg.scale_min = DEFAULT_SCALE_MIN
         cfg.clamp()
         return cfg
 
@@ -166,7 +170,7 @@ class Config:
         return False
 
     def clamp(self) -> None:
-        self.config_version = 23
+        self.config_version = 24
         low, high = RENDER_DISTANCE_BOUNDS
         self.max_distance = min(high, max(low, float(self.max_distance)))
         self.min_distance = min(self.max_distance, max(0.0, float(self.min_distance)))
@@ -178,10 +182,10 @@ class Config:
         low, high = SCALE_MIN_BOUNDS
         self.scale_min = min(high, max(low, float(self.scale_min)))
         self.label_size = min(20, max(10, int(self.label_size)))
-        self.animal_realtime_limit = min(50, max(10, int(self.animal_realtime_limit)))
-        self.animal_warm_limit = min(100, max(20, int(self.animal_warm_limit)))
-        self.bird_realtime_limit = min(100, max(10, int(self.bird_realtime_limit)))
-        self.bird_warm_limit = min(200, max(20, int(self.bird_warm_limit)))
+        self.animal_realtime_limit = min(50, max(1, int(self.animal_realtime_limit)))
+        self.animal_warm_limit = min(100, max(1, int(self.animal_warm_limit)))
+        self.bird_realtime_limit = min(50, max(1, int(self.bird_realtime_limit)))
+        self.bird_warm_limit = min(100, max(1, int(self.bird_warm_limit)))
         self.manual_fov = min(120.0, max(20.0, float(self.manual_fov)))
         if self.target_fps not in FRAME_RATE_OPTIONS:
             self.target_fps = DEFAULT_TARGET_FPS
@@ -211,11 +215,8 @@ DEFAULT_OFFSETS = {
     "world_manager": 0xB8,
     "manager_begin": 0x28,
     "manager_end": 0x30,
-    "entity_position": 0x148,
     "entity_anchor_link": 0x10,
     "entity_anchor_rva": 0x30,
-    "entity_foot_link": 0x2F8,
-    "entity_foot_rva": 0x128,
     "entity_species": 0x28,
     "entity_hp": 0x17C,
     "entity_hp_max": 0x178,
