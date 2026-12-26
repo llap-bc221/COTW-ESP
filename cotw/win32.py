@@ -30,6 +30,11 @@ PROCESS_QUERY_LIMITED_INFORMATION = 0x1000
 SYNCHRONIZE = 0x00100000
 PROCESS_VM_READ = 0x0010
 MAX_PATH = 260
+GWL_STYLE = -16
+WS_CAPTION = 0x00C00000
+WS_POPUP = 0x80000000
+WS_MAXIMIZE = 0x01000000
+MONITOR_DEFAULTTONEAREST = 2
 
 
 def start_high_resolution_timers(period_ms: int = 1) -> bool:
@@ -77,6 +82,15 @@ class MODULEENTRY32W(ctypes.Structure):
     ]
 
 
+class MONITORINFO(ctypes.Structure):
+    _fields_ = [
+        ("cbSize", wt.DWORD),
+        ("rcMonitor", wt.RECT),
+        ("rcWork", wt.RECT),
+        ("dwFlags", wt.DWORD),
+    ]
+
+
 kernel32.CreateToolhelp32Snapshot.argtypes = [wt.DWORD, wt.DWORD]
 kernel32.CreateToolhelp32Snapshot.restype = wt.HANDLE
 kernel32.Process32FirstW.argtypes = [wt.HANDLE, ctypes.POINTER(PROCESSENTRY32W)]
@@ -113,6 +127,8 @@ user32.GetWindowThreadProcessId.argtypes = [wt.HWND, ctypes.POINTER(wt.DWORD)]
 user32.GetWindowThreadProcessId.restype = wt.DWORD
 user32.IsWindowVisible.argtypes = [wt.HWND]
 user32.IsWindowVisible.restype = wt.BOOL
+user32.IsWindow.argtypes = [wt.HWND]
+user32.IsWindow.restype = wt.BOOL
 user32.GetClientRect.argtypes = [wt.HWND, ctypes.POINTER(wt.RECT)]
 user32.GetClientRect.restype = wt.BOOL
 user32.ClientToScreen.argtypes = [wt.HWND, ctypes.POINTER(wt.POINT)]
@@ -136,6 +152,10 @@ user32.SetWindowPos.argtypes = [
 user32.SetWindowPos.restype = wt.BOOL
 user32.GetAsyncKeyState.argtypes = [ctypes.c_int]
 user32.GetAsyncKeyState.restype = ctypes.c_short
+user32.MonitorFromWindow.argtypes = [wt.HWND, wt.DWORD]
+user32.MonitorFromWindow.restype = wt.HANDLE
+user32.GetMonitorInfoW.argtypes = [wt.HANDLE, ctypes.POINTER(MONITORINFO)]
+user32.GetMonitorInfoW.restype = wt.BOOL
 
 
 @dataclass(frozen=True)
@@ -232,6 +252,15 @@ def find_game_window(pid: int) -> int | None:
     return max(candidates)[1]
 
 
+def window_belongs_to_process(hwnd: int | None, pid: int | None) -> bool:
+    if not hwnd or not pid or not user32.IsWindow(hwnd):
+        return False
+    owner = wt.DWORD()
+    if not user32.GetWindowThreadProcessId(hwnd, ctypes.byref(owner)):
+        return False
+    return owner.value == pid
+
+
 def client_rect_screen(hwnd: int) -> WindowRect | None:
     rect = wt.RECT()
     if not user32.GetClientRect(hwnd, ctypes.byref(rect)):
@@ -240,6 +269,48 @@ def client_rect_screen(hwnd: int) -> WindowRect | None:
     if not user32.ClientToScreen(hwnd, ctypes.byref(point)):
         return None
     return WindowRect(point.x, point.y, rect.right - rect.left, rect.bottom - rect.top)
+
+
+def fullscreen_from_window_state(
+    style: int,
+    client: WindowRect | None,
+    monitor: WindowRect | None,
+) -> bool:
+    if client is None or monitor is None:
+        return False
+    if not (style & WS_POPUP) or (style & WS_CAPTION):
+        return False
+    if style & WS_MAXIMIZE:
+        # 最大化无边框窗口仍属于窗口模式，覆盖显示器并不等于独占全屏。
+        return False
+    return (
+        client.x <= monitor.x
+        and client.y <= monitor.y
+        and client.x + client.width >= monitor.x + monitor.width
+        and client.y + client.height >= monitor.y + monitor.height
+    )
+
+
+def is_fullscreen_window(hwnd: int) -> bool:
+    style = int(user32.GetWindowLongPtrW(hwnd, GWL_STYLE) or 0)
+    client = client_rect_screen(hwnd)
+    if client is None:
+        return False
+    monitor_handle = user32.MonitorFromWindow(hwnd, MONITOR_DEFAULTTONEAREST)
+    if not monitor_handle:
+        return False
+    info = MONITORINFO()
+    info.cbSize = ctypes.sizeof(MONITORINFO)
+    if not user32.GetMonitorInfoW(monitor_handle, ctypes.byref(info)):
+        return False
+    bounds = info.rcMonitor
+    monitor = WindowRect(
+        bounds.left,
+        bounds.top,
+        bounds.right - bounds.left,
+        bounds.bottom - bounds.top,
+    )
+    return fullscreen_from_window_state(style, client, monitor)
 
 
 def foreground_pid() -> int:

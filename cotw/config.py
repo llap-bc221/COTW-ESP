@@ -7,20 +7,33 @@ import os
 import sys
 from dataclasses import asdict, dataclass, fields
 
-APP_NAME = "COTW ESP"
-APP_VERSION = "1.2"
+APP_NAME = "COTW-ESP"
+APP_VERSION = "2.1"
 APP_AUTHOR = "会发光的AP"
 GAME_EXE = "theHunterCotW_F.exe"
-DEFAULT_TARGET_FPS = 60
+BUILTIN_GAME_VERSION = "3413561"
+BUILTIN_ARCHIVES_VERSION = "3412188"
+DEFAULT_TARGET_FPS = 120
 FRAME_RATE_OPTIONS = (60, 90, 120)
 OPACITY_FLOOR = 0.10
-FIXED_MAX_DISTANCE = 500.0
+ALPHA_STEP = 0.05
+RENDER_DISTANCE_BOUNDS = (100.0, 800.0)
+DEFAULT_RENDER_DISTANCE = 500.0
+LABEL_MERGE_DISTANCE_BOUNDS = (50, 200)
+DEFAULT_LABEL_MERGE_DISTANCE = 50
+MERGE_THRESHOLD_LEVEL_BOUNDS = (1, 5)
+DEFAULT_MERGE_THRESHOLD_LEVEL = 2
+SCALE_MAX_BOUNDS = (1.0, 3.0)
+DEFAULT_SCALE_MAX = 1.0
+SCALE_MIN_BOUNDS = (0.2, 1.0)
+DEFAULT_SCALE_MIN = 0.6186379928315413
 
 MARKER_STYLES: dict[str, str] = {
     "corners": "四角框",
     "box": "方框",
     "triangle": "倒三角",
     "diamond": "菱形",
+    "dot": "圆点",
 }
 
 HERE = os.path.dirname(os.path.abspath(__file__))
@@ -29,27 +42,56 @@ APP_DIR = (
     if getattr(sys, "frozen", False)
     else os.path.dirname(HERE)
 )
-CONFIG_PATH = os.path.join(APP_DIR, "config.json")
+APP_DATA_DIR = os.path.join(APP_DIR, "ESP_data")
+CONFIG_PATH = os.path.join(APP_DATA_DIR, "config.json")
+CALIBRATION_PATH = os.path.join(APP_DATA_DIR, "calibration.json")
+NAME_TABLE_PATH = os.path.join(APP_DATA_DIR, "name_table.tsv")
+FUR_DATA_PATH = os.path.join(APP_DATA_DIR, "fur_variants.tsv")
+FUR_REFERENCE_PATH = os.path.join(HERE, "fur_variants.tsv")
+SCORING_DATA_PATH = os.path.join(APP_DATA_DIR, "scoring_ranges.tsv")
+SCORING_REFERENCE_PATH = os.path.join(HERE, "scoring_ranges.tsv")
+SPECIES_REFERENCE_PATH = os.path.join(APP_DATA_DIR, "species_hash_names.tsv")
+UNKNOWN_SPECIES_LOG_PATH = os.path.join(APP_DATA_DIR, "unknown_species.log")
+DATA_STATUS_PATH = os.path.join(APP_DATA_DIR, "data_status.json")
+
+
+def ensure_app_data_dir() -> None:
+    os.makedirs(APP_DATA_DIR, exist_ok=True)
+
+
+def snap_opacity(value: float) -> float:
+    snapped = round(float(value) / ALPHA_STEP) * ALPHA_STEP
+    return round(min(1.0, max(OPACITY_FLOOR, snapped)), 2)
 
 
 @dataclass
 class Config:
-    config_version: int = 21
-    max_distance: float = FIXED_MAX_DISTANCE
+    config_version: int = 24
+    max_distance: float = DEFAULT_RENDER_DISTANCE
     min_distance: float = 0.0
     alpha_unscoped: float = 1.0
     alpha_scoped: float = 0.8
-    alpha_min_distance: float = 0.25
+    alpha_min_distance: float = 0.50
+    scale_max: float = DEFAULT_SCALE_MAX
+    scale_min: float = DEFAULT_SCALE_MIN
     show_names: bool = True
+    show_class: bool = False
     show_grade: bool = True
     show_distance: bool = True
     show_health: bool = True
+    show_rare_fur: bool = True
+    show_rare_fur_name: bool = True
+    show_score_percent: bool = True
+    show_weight_percent: bool = False
     show_birds: bool = False
+    show_alive: bool = True
     show_corpses: bool = True
-    marker_style: str = "corners"
+    marker_style: str = "diamond"
     show_labels: bool = True
     show_markers: bool = True
     group_targets: bool = True
+    merge_threshold_level: int = DEFAULT_MERGE_THRESHOLD_LEVEL
+    label_merge_distance: int = DEFAULT_LABEL_MERGE_DISTANCE
     animal_realtime_limit: int = 20
     animal_warm_limit: int = 60
     bird_realtime_limit: int = 20
@@ -108,13 +150,13 @@ class Config:
             cfg.alpha_scoped = 0.8
             cfg.show_birds = False
             cfg.target_fps = DEFAULT_TARGET_FPS
-            cfg.marker_style = "corners"
+            cfg.marker_style = "diamond"
         if not isinstance(data.get("config_version"), int) or data["config_version"] < 20:
             cfg.alpha_unscoped = 1.0
             cfg.alpha_scoped = 0.8
             cfg.alpha_min_distance = 0.25
             cfg.show_birds = False
-            cfg.marker_style = "corners"
+            cfg.marker_style = "diamond"
             cfg.animal_realtime_limit = 20
             cfg.animal_warm_limit = 60
             cfg.bird_realtime_limit = 20
@@ -123,6 +165,20 @@ class Config:
             cfg.window_topmost = False
         if not isinstance(data.get("config_version"), int) or data["config_version"] < 21:
             cfg.show_corpses = True
+        if not isinstance(data.get("config_version"), int) or data["config_version"] < 22:
+            cfg.max_distance = DEFAULT_RENDER_DISTANCE
+            cfg.scale_max = DEFAULT_SCALE_MAX
+            cfg.scale_min = DEFAULT_SCALE_MIN
+        if not isinstance(data.get("config_version"), int) or data["config_version"] < 23:
+            cfg.max_distance = DEFAULT_RENDER_DISTANCE
+            cfg.alpha_unscoped = 1.0
+            cfg.alpha_scoped = 0.8
+            cfg.alpha_min_distance = 0.40
+            cfg.scale_max = DEFAULT_SCALE_MAX
+            cfg.scale_min = DEFAULT_SCALE_MIN
+        if not isinstance(data.get("config_version"), int) or data["config_version"] < 24:
+            cfg.scale_max = DEFAULT_SCALE_MAX
+            cfg.scale_min = DEFAULT_SCALE_MIN
         cfg.clamp()
         return cfg
 
@@ -143,22 +199,33 @@ class Config:
         return False
 
     def clamp(self) -> None:
-        self.config_version = 21
-        self.max_distance = FIXED_MAX_DISTANCE
+        self.config_version = 24
+        low, high = RENDER_DISTANCE_BOUNDS
+        self.max_distance = min(high, max(low, float(self.max_distance)))
         self.min_distance = min(self.max_distance, max(0.0, float(self.min_distance)))
-        self.alpha_unscoped = min(1.0, max(OPACITY_FLOOR, float(self.alpha_unscoped)))
-        self.alpha_scoped = min(1.0, max(OPACITY_FLOOR, float(self.alpha_scoped)))
-        self.alpha_min_distance = min(1.0, max(OPACITY_FLOOR, float(self.alpha_min_distance)))
+        self.alpha_unscoped = snap_opacity(self.alpha_unscoped)
+        self.alpha_scoped = snap_opacity(self.alpha_scoped)
+        self.alpha_min_distance = snap_opacity(self.alpha_min_distance)
+        low, high = SCALE_MAX_BOUNDS
+        self.scale_max = min(high, max(low, float(self.scale_max)))
+        low, high = SCALE_MIN_BOUNDS
+        self.scale_min = min(high, max(low, float(self.scale_min)))
         self.label_size = min(20, max(10, int(self.label_size)))
-        self.animal_realtime_limit = min(50, max(10, int(self.animal_realtime_limit)))
-        self.animal_warm_limit = min(100, max(20, int(self.animal_warm_limit)))
-        self.bird_realtime_limit = min(100, max(10, int(self.bird_realtime_limit)))
-        self.bird_warm_limit = min(200, max(20, int(self.bird_warm_limit)))
+        low, high = LABEL_MERGE_DISTANCE_BOUNDS
+        self.label_merge_distance = min(high, max(low, int(self.label_merge_distance)))
+        low, high = MERGE_THRESHOLD_LEVEL_BOUNDS
+        self.merge_threshold_level = min(
+            high, max(low, int(self.merge_threshold_level))
+        )
+        self.animal_realtime_limit = min(50, max(1, int(self.animal_realtime_limit)))
+        self.animal_warm_limit = min(100, max(1, int(self.animal_warm_limit)))
+        self.bird_realtime_limit = min(50, max(1, int(self.bird_realtime_limit)))
+        self.bird_warm_limit = min(100, max(1, int(self.bird_warm_limit)))
         self.manual_fov = min(120.0, max(20.0, float(self.manual_fov)))
         if self.target_fps not in FRAME_RATE_OPTIONS:
             self.target_fps = DEFAULT_TARGET_FPS
         if self.marker_style not in MARKER_STYLES:
-            self.marker_style = "corners"
+            self.marker_style = "diamond"
 
     def save(self) -> None:
         try:
@@ -183,11 +250,8 @@ DEFAULT_OFFSETS = {
     "world_manager": 0xB8,
     "manager_begin": 0x28,
     "manager_end": 0x30,
-    "entity_position": 0x148,
     "entity_anchor_link": 0x10,
     "entity_anchor_rva": 0x30,
-    "entity_foot_link": 0x2F8,
-    "entity_foot_rva": 0x128,
     "entity_species": 0x28,
     "entity_hp": 0x17C,
     "entity_hp_max": 0x178,
@@ -196,5 +260,6 @@ DEFAULT_OFFSETS = {
     "entity_weight": 0x19C,
     "entity_trophy": 0x1A0,
     "species_path": 0xC0,
+    "species_name_hash": 0x08,
     "matrix_layout": "col",
 }

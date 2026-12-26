@@ -2,8 +2,8 @@
 setlocal
 cd /d "%~dp0"
 
-if exist "%~dp0COTW ESP.exe" (
-    start "" "%~dp0COTW ESP.exe"
+for %%F in ("%~dp0COTW-ESP*.exe") do (
+    start "" "%%~fF"
     exit /b 0
 )
 
@@ -22,6 +22,6 @@ if not errorlevel 1 (
     if not errorlevel 1 exit /b 0
 )
 
-echo COTW ESP.exe was not found. Run it directly, or install Python 3.10+ with Pillow to run main.py.
+echo 未找到发布版程序，且无法运行 main.py。请安装 Python 3.10+ 和 Pillow。
 pause
 endlocal

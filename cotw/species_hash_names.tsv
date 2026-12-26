@@ -1,0 +1,136 @@
+hash	key	english	chinese	class
+0525371a	american_mink	AMERICAN MINK	美洲水貂	1
+f5197d63	antelope_jackrabbit	ANTELOPE JACKRABBIT	羚羊兔	1
+082f444d	black_grouse	BLACK GROUSE	黑琴鸡	1
+4cb39424	northern_bobwhite_quail	BOBWHITE QUAIL	山齿鹑	1
+082fa894	canada_goose	CANADA GOOSE	黑额黑雁	1
+9ee47506	cinnamon_teal	CINNAMON TEAL	桂红水鸭	1
+dcf7704a	dusky_grouse	DUSKY GROUSE	蓝镰翅鸡	1
+8ed8741a	eastern_cottontail_rabbit	EASTERN COTTONTAIL RABBIT	东部白尾灰兔	1
+f004161e	eastern_wild_turkey	EASTERN WILD TURKEY	东部野生火鸡	1
+fbc7a07c	eurasian_pine_marten	EURASIAN PINE MARTEN	欧亚松貂	1
+10ff8615	eurasian_teal	EURASIAN TEAL	绿翅鸭	1
+92411d2a	eurasian_wigeon	EURASIAN WIGEON	赤颈鸭	1
+d47b285e	eurasian_woodcock	EURASIAN WOODCOCK	欧亚丘鹬	1
+7831ed11	eu_hare	EUROPEAN HARE	欧洲薮兔	1
+444592e3	eu_rabbit	EUROPEAN RABBIT	欧洲野兔	1
+43047a3f	ferruginous_duck	FERRUGINOUS DUCK	白眼潜鸭	1
+2762f4fc	gadwall	GADWALL	赤膀鸭	1
+c4703b41	goldeneye	GOLDENEYE	鹊鸭	1
+4481e7d2	greater_grison	GREATER GRISON	大草原鼬	1
+ca2e3f19	green_wing_teal	GREEN-WINGED TEAL	美洲小水鸭	1
+d9f5d38c	greylag_goose	GREYLAG GOOSE	灰雁	1
+e52b44a8	harlequin_duck	HARLEQUIN DUCK	丑鸭	1
+0bd2a791	hazel_grouse	HAZEL GROUSE	花尾榛鸡	1
+78a83a54	magpie_goose	MAGPIE GOOSE	鹊雁	1
+c53a960d	mallard	MALLARD	绿头鸭	1
+4a0a4e9f	wild_turkey	MERRIAM TURKEY	大平原火鸡	1
+4bff55bb	mountain_hare	MOUNTAIN HARE	雪兔	1
+a44c351e	northern_pintail	NORTHERN PINTAIL	针尾鸭	1
+dade093b	red_grouse	RED GROUSE	红松鸡	1
+3d68d994	red_squirrel	RED SQUIRREL	红松鼠	1
+a2e717d8	pheasant	RING-NECKED PHEASANT	环颈雉鸡	1
+74ba696e	rio_grande_turkey	RIO GRANDE TURKEY	格兰德火鸡	1
+5cef5bf1	rock_ptarmigan	ROCK PTARMIGAN	岩雷鸟	1
+9e44da81	scrub_hare	SCRUB HARE	薮兔	1
+329e7038	snow_goose	SNOW GOOSE	雪雁	1
+15a56c6a	stubble_quail	STUBBLE QUAIL	澳洲鹌鹑	1
+c0550dc0	stubble_quail	STUBBLE QUAIL	澳洲鹌鹑	1
+dabaa277	tufted_duck	TUFTED DUCK	凤头潜鸭	1
+d064838d	tundra_bean_goose	TUNDRA BEAN GOOSE	冻原豆雁	1
+527a8598	western_capercaillie	WESTERN CAPERCAILLIE	西方松鸡	1
+5ce83294	western_mountain_coati	WESTERN MOUNTAIN COATI	西部长鼻浣熊	1
+7f16ba7b	jackrabbit	WHITE-TAILED JACKRABBIT	白尾兔	1
+17433bdd	willow_ptarmigan	WILLOW PTARMIGAN	柳雷鸟	1
+ea915c0d	wood_duck	WOOD DUCK	林鸳鸯	1
+0902a9d3	woolly_hare	WOOLLY HARE	高原兔	1
+61d29676	bobcat	BOBCAT	山猫	2
+a630d8e8	raccoon	COMMON RACCOON	北美浣熊	2
+9660cd74	coyote	COYOTE	郊狼	2
+b8fdc675	european_badger	EUROPEAN BADGER	欧洲獾	2
+eaec75f3	gray_fox	GRAY FOX	灰狐	2
+3a6a48d0	mexican_bobcat	MEXICAN BOBCAT	墨西哥山猫	2
+64639ed5	north_american_beaver	NORTH AMERICAN BEAVER	北美河狸	2
+aea1a44a	northern_red_muntjac	NORTHERN RED MUNTJAC	北方赤麂	2
+57dd1736	ocelot	OCELOT	虎猫	2
+20e1d10c	raccoon_dog	RACCOON DOG	貉	2
+f08293a6	red_fox	RED FOX	赤狐	2
+89ca3fd6	siberian_musk_deer	SIBERIAN MUSK DEER	西伯利亚原麝	2
+57703adf	sidestriped_jackal	SIDE-STRIPED JACKAL	侧纹胡狼	2
+d3fb9837	tibetan_fox	TIBETAN FOX	藏狐	2
+ab65ba2c	wild_haggis	WILD HAGGIS	野生哈吉斯	2
+e0e4d8a9	axis_deer	AXIS DEER	斑轴鹿	3
+56e88361	blackbuck	BLACKBUCK	黑羚	3
+164d56d8	chamois	CHAMOIS	臆羚	3
+c500a572	collared_peccary	COLLARED PECCARY	领西貒	3
+304d711a	eurasian_lynx	EURASIAN LYNX	欧亚猞猁	3
+80818794	feral_goat	FERAL GOAT	野山羊	3
+46dab4de	hog_deer	HOG DEER	豚鹿	3
+27292cb5	prong_horn	PRONGHORN	叉角羚	3
+960bed13	roe_deer	ROE DEER	狍鹿	3
+aec9f5e1	springbok	SPRINGBOK	跳羚	3
+54baaabe	taruca	TARUCA	马驼鹿	3
+0e2e6a23	vicuna	VICUÑA	骆马	3
+e4746db6	beceite_ibex	BECEITE IBEX	贝塞特山羊	4
+c8f87df1	blacktail_deer	BLACKTAIL DEER	黑尾鹿	4
+41dd718d	blue_sheep	BLUE SHEEP	岩羊	4
+18b15583	capybara	CAPYBARA	水豚	4
+99155def	eastern_grey_kangaroo	EASTERN GRAY KANGAROO	东部灰袋鼠	4
+828d37e0	fallow_deer	FALLOW DEER	黄鹿	4
+c439bf33	gredos_ibex	GREDOS IBEX	格雷多斯山羊	4
+e9540b69	tahr	HIMALAYAN TAHR	喜马拉雅塔尔羊	4
+6037f1cd	iberian_mouflon	IBERIAN MOUFLON	伊比利亚摩弗伦羊	4
+4f79028d	lesser_kudu	LESSER KUDU	小旋角羚	4
+ec7edd87	mountain_goat	MOUNTAIN GOAT	北美野山羊	4
+f7620300	ronda_ibex	RONDA IBEX	朗达山羊	4
+e5be7394	sika_deer	SIKA DEER	梅花鹿	4
+5c3fccc7	snow_leopard	SNOW LEOPARD	雪豹	4
+03dd15d0	southeastern_ibex	SOUTHEASTERN SPANISH IBEX	西班牙东南部山羊	4
+61d18658	warthog	WARTHOG	疣猪	4
+430803d2	whitetail_deer	WHITETAIL DEER	白尾鹿	4
+a4c4d3f5	desert_bighorn_sheep	DESERT BIGHORN SHEEP	沙漠大角羊	5
+d19e69e0	feral_pig	FERAL PIG	山猪	5
+e6149a20	javan_rusa	JAVAN RUSA	鬣鹿	5
+cadeb854	puma	MOUNTAIN LION	美洲狮	5
+05713e25	mule_deer	MULE DEER	骡鹿	5
+59416b54	puma	PUMA	美洲狮	5
+06841c0e	bighorn_sheep	ROCKY MOUNTAIN BIGHORN SHEEP	落基山大角羊	5
+6391988e	wild_boar	WILD BOAR	野猪	5
+a5a352eb	wild_hog	WILD HOG	野猪	5
+09204916	barasingha	BARASINGHA	沼鹿	6
+62f546bd	blue_wildebeest	BLUE WILDEBEEST	蓝角马	6
+61b01b8b	gemsbok	GEMSBOK	南非剑羚	6
+ea3fda8a	caribou	GRANT CARIBOU	格兰特驯鹿	6
+cc43f01d	gray_wolf	GRAY WOLF	灰狼	6
+0ea8a357	iberian_wolf	IBERIAN WOLF	伊比利亚狼	6
+2f37fe72	jaguar	JAGUAR	美洲豹	6
+93bcb636	reindeer	MOUNTAIN REINDEER	山地驯鹿	6
+04185bc6	nilgai	NILGAI	蓝牛羚	6
+9ce99cf9	pere_davids_deer	PÈRE DAVID'S DEER	麋鹿 	6
+26fa9f96	red_deer	RED DEER	赤鹿	6
+29489849	scimitar_horned_oryx	SCIMITAR-HORNED ORYX	弯角剑羚	6
+10b1a28c	south_american_tapir	SOUTH AMERICAN TAPIR	南美貘	6
+4c619d12	spectacled_bear	SPECTACLED BEAR	眼镜熊	6
+ea1230e0	woodland_caribou	WOODLAND CARIBOU	林地驯鹿	6
+d39f5fa2	american_alligator	AMERICAN ALLIGATOR	美洲短吻鳄	7
+5e9a73ca	black_bear	BLACK BEAR	美洲黑熊	7
+a845c229	black_caiman	BLACK CAIMAN	黑凯门鳄	7
+399b27a0	eurasian_brown_bear	BROWN BEAR	棕熊	7
+96d77597	manitoban_elk	MANITOBAN ELK	马尼托巴麋鹿	7
+6e0486c2	rockymountain_elk	ROCKY MOUNTAIN ELK	落基山麋鹿	7
+a31054ae	roosevelt_elk	ROOSEVELT ELK	罗斯福麋鹿	7
+ed7ce362	sambar	SAMBAR	黑鹿	7
+2157014d	ankole_watusi	ANKOLE-WATUSI	安科拉长角牛	8
+54dd4c77	grizzly_bear	GRIZZLY BEAR	灰熊	8
+faade638	moose	MOOSE	驼鹿	8
+a2cbc896	saltwater_crocodile	SALTWATER CROCODILE	咸水鳄	8
+7e56b7ca	banteng	BANTENG	爪哇野牛	9
+1f387929	bengal_tiger	BENGAL TIGER	孟加拉虎	9
+56ed5eb1	cape_buffalo	CAPE BUFFALO	好望角水牛	9
+e134ea44	eu_bison	EUROPEAN BISON	欧洲野牛	9
+4253df33	homo_sapien	HOMO SAPIENS	智人	9
+862b4fb0	lion	LION	狮子	9
+01202369	plains_bison	PLAINS BISON	美洲平原野牛	9
+c6c38ef0	water_buffalo	WATER BUFFALO	水牛	9
+25fe165e	wild_yak	WILD YAK	野牦牛	9
+3c5d278d	wood_bison	WOOD BISON	森林野牛	9

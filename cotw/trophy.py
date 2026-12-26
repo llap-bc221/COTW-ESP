@@ -1,15 +1,20 @@
-"""Trophy grade from the local game catalogue and live animal statistics."""
+"""奖杯等级根据当前体重与评分数据计算。"""
 from __future__ import annotations
 
 import math
 
-from .catalog import CATALOG
+from .scoring_data import (
+    ScoringDataError,
+    ScoringRange,
+    ScoringTable,
+    active_scoring_table,
+)
 
 GRADES = ("无", "铜", "银", "金", "钻", "珍禽异兽")
 GRADE_COLORS: dict[str, tuple[int, int, int]] = {
     "无": (154, 164, 178),
     "铜": (205, 137, 92),
-    "银": (214, 222, 233),
+    "银": (240, 247, 255),
     "金": (255, 209, 92),
     "钻": (86, 214, 255),
     "珍禽异兽": (190, 255, 64),
@@ -17,61 +22,70 @@ GRADE_COLORS: dict[str, tuple[int, int, int]] = {
 GRADE_DEFAULT = GRADE_COLORS["无"]
 
 
-def _sex_value(sex: str | None) -> int | None:
+def _table() -> ScoringTable | None:
+    try:
+        return active_scoring_table()
+    except ScoringDataError:
+        return None
+
+
+def _sex_gender(sex: str | None) -> str | None:
     if sex == "♂":
-        return 0
+        return "male"
     if sex == "♀":
-        return 1
+        return "female"
     return None
 
 
-def _scored_rows(species_key: str, sex: str | None) -> list[tuple]:
-    entry = CATALOG.get(species_key)
-    if not entry:
+def _scored_rows(
+    species_key: str,
+    sex: str | None,
+    table: ScoringTable | None = None,
+) -> list[ScoringRange]:
+    table = table or _table()
+    if table is None:
         return []
-    wanted = _sex_value(sex)
-    if wanted is None:
+    gender = _sex_gender(sex)
+    if gender is None:
         return []
     return [
         row
-        for row in entry["scoring"]
-        if (wanted is None or row[0] == wanted)
-        and row[3] is not None
-        and row[4] is not None
-        and row[4] > row[3]
-        and row[4] > 0
+        for row in table.ranges_for(species_key, gender)
+        if row.score_high > row.score_low and row.score_high > 0.0
     ]
 
 
-def _distribution(species_key: str, sex: str | None, weight_kg: float | None) -> tuple | None:
-    rows = _scored_rows(species_key, sex)
+def _distribution(
+    species_key: str,
+    sex: str | None,
+    weight_kg: float | None,
+    table: ScoringTable | None = None,
+) -> ScoringRange | None:
+    rows = _scored_rows(species_key, sex, table)
     if not rows:
         return None
     if weight_kg is not None and math.isfinite(weight_kg):
-        matching = [row for row in rows if row[1] <= weight_kg <= row[2]]
+        matching = [
+            row for row in rows if row.weight_low <= weight_kg <= row.weight_high
+        ]
         if matching:
-            return min(matching, key=lambda row: row[2] - row[1])
-        return min(rows, key=lambda row: abs((row[1] + row[2]) * 0.5 - weight_kg))
-    normal = [row for row in rows if not row[5]]
-    return max(normal or rows, key=lambda row: row[4])
+            return min(matching, key=lambda row: row.weight_high - row.weight_low)
+        return min(
+            rows,
+            key=lambda row: abs((row.weight_low + row.weight_high) * 0.5 - weight_kg),
+        )
+    normal = [row for row in rows if not row.great_one]
+    return max(normal or rows, key=lambda row: row.score_high)
 
 
-def _species_normal_range(species_key: str) -> tuple[float, float] | None:
-    entry = CATALOG.get(species_key)
-    if not entry:
+def _species_normal_range(
+    species_key: str,
+    table: ScoringTable | None = None,
+) -> tuple[float, float] | None:
+    table = table or _table()
+    if table is None:
         return None
-    rows = [
-        row
-        for row in entry["scoring"]
-        if not row[5]
-        and row[3] is not None
-        and row[4] is not None
-        and row[4] > row[3]
-        and row[4] > 0
-    ]
-    if not rows:
-        return None
-    return min(float(row[3]) for row in rows), max(float(row[4]) for row in rows)
+    return table.normal_score_range(species_key)
 
 
 def is_great_one(
@@ -93,27 +107,29 @@ def is_great_one(
     if not rows:
         return False
 
-    def matches(row: tuple) -> bool:
+    def matches(row) -> bool:
         return (
-            row[1] <= weight_kg <= row[2]
-            and row[3] <= trophy_score <= row[4]
+            row.weight_low <= weight_kg <= row.weight_high
+            and row.score_low <= trophy_score <= row.score_high
         )
 
-    great = any(row[5] and matches(row) for row in rows)
+    great = any(row.great_one and matches(row) for row in rows)
     if not great:
         return False
-    return not any(not row[5] and matches(row) for row in rows)
+    return not any(not row.great_one and matches(row) for row in rows)
 
 
 def thresholds(
-    species_key: str, sex: str | None, weight_kg: float | None
+    species_key: str,
+    sex: str | None,
+    weight_kg: float | None,
 ) -> tuple[float, float, float] | None:
     """Return the silver, gold and diamond thresholds derived from RTPC min/max scores."""
     row = _distribution(species_key, sex, weight_kg)
     if row is None:
         return None
-    if row[5]:
-        low, high = float(row[3]), float(row[4])
+    if row.great_one:
+        low, high = float(row.score_low), float(row.score_high)
     else:
         normal_range = _species_normal_range(species_key)
         if normal_range is None:
@@ -131,7 +147,7 @@ def grade_for(
 ) -> str:
     if trophy_score is None or not math.isfinite(trophy_score) or trophy_score <= 0.0:
         return "无"
-    if _sex_value(sex) is None or not _scored_rows(species_key, sex):
+    if not _scored_rows(species_key, sex):
         return "无"
     if is_great_one(species_key, sex, weight_kg, trophy_score):
         return "珍禽异兽"

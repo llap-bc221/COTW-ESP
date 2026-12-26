@@ -1,35 +1,76 @@
-"""Translate the game's species resource path into the local Chinese catalogue."""
+"""Translate the game's species resource path into current species data."""
 from __future__ import annotations
 
 import re
+import unicodedata
 from dataclasses import dataclass
 
-from .catalog import CATALOG
+from .names import log_unknown_species_hash, lookup_name_hash
+from .scoring_data import ScoringDataError, ScoringTable, active_scoring_table
 
-_MALE = re.compile(r"(?:_|/)(male|m)$", re.IGNORECASE)
-_FEMALE = re.compile(r"(?:_|/)(female|f)$", re.IGNORECASE)
+_MALE = re.compile(r"(?:^|[_-]|/)(male|m)$", re.IGNORECASE)
+_FEMALE = re.compile(r"(?:^|[_-]|/)(female|f)$", re.IGNORECASE)
+_SEX_SUFFIX = re.compile(r"(?:_|-)(?:male|female|m|f)$", re.IGNORECASE)
 _NOISE = re.compile(
     r"(?:_(?:ragdoll|skeleton|mesh|model|adult|juvenile|young|mature|"
     r"albino|melanistic|leucistic|piebald|golden|great_one)|\.(?:rtpc|gdcc|mesh|dds))$",
     re.IGNORECASE,
 )
-_FALLBACK_NAMES = {
-    "fallow_deer": "黇鹿",
-    "roe_deer": "狍鹿",
-    "sika_deer": "梅花鹿",
-    "axis_deer": "斑轴鹿",
-    "red_deer": "马鹿",
-    "whitetail_deer": "白尾鹿",
-    "blacktail_deer": "黑尾鹿",
-    "mule_deer": "骡鹿",
-    "reindeer": "山地驯鹿",
-    "moose": "驼鹿",
-    "roosevelt_elk": "罗斯福麋鹿",
-    "pronghorn": "叉角羚",
-    "canada_goose": "黑额黑雁",
-    "mallard": "绿头鸭",
-    "wild_boar": "野猪",
+_ALIASES = {
+    "whitetaileddeer": "whitetail_deer",
+    "blacktaileddeer": "blacktail_deer",
+    "whitetailedjackrabbit": "jackrabbit",
+    "rockymountainbighornsheep": "bighorn_sheep",
+    "bighornsheep": "bighorn_sheep",
+    "brownbear": "eurasian_brown_bear",
+    "europeanbison": "eu_bison",
+    "europeanhare": "eu_hare",
+    "europeanrabbit": "eu_rabbit",
+    "merriamturkey": "wild_turkey",
+    "merriamsturkey": "wild_turkey",
+    "commonraccoon": "raccoon",
+    "northamericanraccoon": "raccoon",
+    "bobwhitequail": "northern_bobwhite_quail",
+    "northernbobwhite": "northern_bobwhite_quail",
+    "southeasternspanishibex": "southeastern_ibex",
+    "easterngraykangaroo": "eastern_grey_kangaroo",
+    "greenwingedteal": "green_wing_teal",
+    "ringneckedpheasant": "pheasant",
+    "ringneckpheasant": "pheasant",
+    "himalayantahr": "tahr",
+    "grantcaribou": "caribou",
+    "mountainreindeer": "reindeer",
+    "mountainlion": "puma",
+    "homosapiens": "homo_sapien",
 }
+
+
+def _normalize_identifier(value: str) -> str:
+    value = unicodedata.normalize("NFKD", value).encode("ascii", "ignore").decode("ascii")
+    return re.sub(r"[^a-z0-9]", "", value.lower())
+
+
+_SPECIES_INDEX_CACHE: tuple[ScoringTable | None, dict[str, str]] = (None, {})
+
+
+def _scoring_table() -> ScoringTable | None:
+    try:
+        return active_scoring_table()
+    except ScoringDataError:
+        return None
+
+
+def _species_index() -> tuple[ScoringTable | None, dict[str, str]]:
+    global _SPECIES_INDEX_CACHE
+    table = _scoring_table()
+    if table is not _SPECIES_INDEX_CACHE[0]:
+        normalized = (
+            {_normalize_identifier(key): key for key in table.species_keys}
+            if table is not None
+            else {}
+        )
+        _SPECIES_INDEX_CACHE = (table, normalized)
+    return _SPECIES_INDEX_CACHE
 
 
 @dataclass(frozen=True)
@@ -38,49 +79,139 @@ class SpeciesInfo:
     name: str
     sex: str | None
     is_bird: bool
+    hunt_class: int | None = None
 
 
-def _humanize(segment: str) -> str:
-    segment = _NOISE.sub("", segment)
-    segment = segment.replace("-", " ").replace("_", " ")
-    segment = re.sub(r"\s+", " ", segment).strip()
-    return " ".join(word.capitalize() for word in segment.split(" ")) if segment else ""
+def _strip_noise(segment: str) -> str:
+    value = segment
+    while True:
+        stripped = _NOISE.sub("", value)
+        if stripped == value:
+            break
+        value = stripped
+    return value.rstrip("_")
 
 
-def parse_species_info(raw: bytes) -> SpeciesInfo:
-    """Return catalogue key, Chinese name, sex symbol and bird flag."""
+def _strip_sex(segment: str) -> str:
+    value = segment
+    while True:
+        stripped = _SEX_SUFFIX.sub("", value)
+        if stripped == value:
+            break
+        value = stripped
+    return value.rstrip("_")
+
+
+def _candidate_variants(segment: str):
+    pending = [segment]
+    seen: set[str] = set()
+    while pending:
+        value = pending.pop(0)
+        if not value or value in seen:
+            continue
+        seen.add(value)
+        yield value
+        without_noise = _strip_noise(value)
+        without_sex = _strip_sex(value)
+        for candidate in (without_noise, without_sex, _strip_sex(without_noise)):
+            if candidate and candidate not in seen:
+                pending.append(candidate)
+
+
+def _resolve_key(candidate: str) -> str:
+    lowered = candidate.lower().strip("_")
+    table, normalized_keys = _species_index()
+    if table is not None and table.contains_species(lowered):
+        return lowered
+    normalized = _normalize_identifier(lowered)
+    alias = _ALIASES.get(normalized)
+    if alias is not None:
+        return alias
+    return normalized_keys.get(normalized, "")
+
+
+def _find_key(parts: list[str], animal_start: int | None) -> str:
+    ordered: list[str] = []
+    if animal_start is not None and animal_start < len(parts):
+        ordered.append(parts[animal_start])
+    if parts and parts[-1] not in ordered:
+        ordered.append(parts[-1])
+    seen: set[str] = set()
+    for segment in ordered:
+        if not segment or segment in seen:
+            continue
+        seen.add(segment)
+        for candidate in _candidate_variants(segment):
+            key = _resolve_key(candidate)
+            if key:
+                return key
+    return ""
+
+
+def _find_sex(parts: list[str]) -> str | None:
+    for segment in reversed(parts):
+        cleaned = _strip_noise(segment)
+        if _MALE.search(cleaned):
+            return "♂"
+        if _FEMALE.search(cleaned):
+            return "♀"
+    return None
+
+
+def parse_species_info(
+    raw: bytes,
+    name_hash: int | None = None,
+    *,
+    allow_path_name: bool = True,
+) -> SpeciesInfo:
+    """Return species key, Chinese name, sex symbol and bird flag."""
     text = raw.split(b"\x00", 1)[0].decode("ascii", "ignore").strip()
-    if not text:
+    if not text and name_hash is None and not allow_path_name:
         return SpeciesInfo("", "未知物种", None, False)
 
     normalized = text.replace("\\", "/").lower()
     parts = [p for p in normalized.split("/") if p]
     is_bird = "/birds/" in "/" + normalized or normalized.startswith("birds/")
 
-    species_part = ""
+    animal_start = None
     for index, part in enumerate(parts):
-        if part in {"animals", "birds"} and index + 1 < len(parts):
-            species_part = parts[index + 1]
+        if part in {"animals", "birds"}:
+            animal_start = index + 1
             break
-    if not species_part:
-        species_part = parts[-1] if parts else ""
 
-    candidates = [species_part, _NOISE.sub("", species_part), species_part.rstrip("_")]
-    key = next((candidate for candidate in candidates if candidate in CATALOG), "")
-    sex: str | None = None
-    if _MALE.search(normalized):
-        sex = "♂"
-    elif _FEMALE.search(normalized):
-        sex = "♀"
-
-    if key:
-        name = CATALOG[key]["name"]
+    key = _find_key(parts, animal_start)
+    table, _ = _species_index()
+    sex = _find_sex(parts)
+    hunt_class = None
+    if name_hash is not None:
+        record = lookup_name_hash(name_hash)
+        if record is not None:
+            key = record.key or key
+            name = record.chinese.strip()
+            hunt_class = record.hunt_class
+            if not name:
+                name = f"未知物种 #{name_hash:08x}"
+                log_unknown_species_hash(name_hash, text, key)
+        else:
+            name = f"未知物种 #{name_hash:08x}"
+            log_unknown_species_hash(name_hash, text, key)
+    elif allow_path_name and key and table is not None:
+        name = table.chinese_name_for(key) or "未知物种"
     else:
-        name = _FALLBACK_NAMES.get(species_part) or _humanize(species_part) or "未知物种"
-    return SpeciesInfo(key=key, name=name, sex=sex, is_bird=is_bird)
+        name = "未知物种"
+    if hunt_class is None and table is not None and key:
+        hunt_class = table.hunt_class_for(key)
+    return SpeciesInfo(
+        key=key, name=name, sex=sex, is_bird=is_bird, hunt_class=hunt_class
+    )
 
 
-def parse_species(raw: bytes) -> tuple[str, str | None, bool]:
+def parse_species(
+    raw: bytes,
+    name_hash: int | None = None,
+    *,
+    allow_path_name: bool = True,
+) -> tuple[str, str | None, bool]:
     """Return (Chinese display name, sex symbol, is_bird)."""
-    info = parse_species_info(raw)
+    info = parse_species_info(raw, name_hash, allow_path_name=allow_path_name)
     return info.name, info.sex, info.is_bird

@@ -2,8 +2,10 @@ from __future__ import annotations
 
 import io
 import ctypes
+import json
 import math
 import os
+import queue
 import struct
 import sys
 import tempfile
@@ -11,14 +13,38 @@ import time
 import unittest
 from contextlib import redirect_stderr
 from dataclasses import replace
+from pathlib import Path
 from unittest.mock import patch
 
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 
 from PIL import Image, ImageDraw  # noqa: E402
 
-from main import snapshot_is_fresh  # noqa: E402
+from main import Engine, snapshot_is_fresh  # noqa: E402
+from cotw.calibration_cache import (  # noqa: E402
+    CalibrationCache,
+    CalibrationCacheError,
+    load_calibration_cache,
+    save_calibration_cache,
+)
 from cotw.config import DEFAULT_OFFSETS, MARKER_STYLES, Config  # noqa: E402
+from cotw.data_status import load_data_status, record_data_status  # noqa: E402
+from cotw.fur_data import FurVariant  # noqa: E402
+from cotw.game_data import (  # noqa: E402
+    LOCALIZATION_VPATH,
+    extract_localization,
+    hash32,
+    locate_localization_file,
+    read_game_version,
+)
+from cotw.names import (  # noqa: E402
+    NameRecord,
+    NameTable,
+    build_name_table,
+    load_name_table,
+    merge_reference_keys,
+    save_name_table,
+)
 from cotw.offsets import scan_camera, scan_world  # noqa: E402
 from cotw.overlay import (  # noqa: E402
     _animal_color,
@@ -30,7 +56,9 @@ from cotw.overlay import (  # noqa: E402
     _label_text,
     _marker_box,
     _mode_opacity,
+    _select_group_fur,
     _target_opacity,
+    _target_scale,
     premultiplied_bgra,
     render_overlay,
     render_overlay_with_rects,
@@ -43,20 +71,34 @@ from cotw.project import (  # noqa: E402
 )
 from cotw.reader import (  # noqa: E402
     Animal,
+    NEW_ANIMAL_RETRY_SECONDS,
+    ReadRequirements,
     Snapshot,
     _compose_view_projection,
     _parse_animal,
+    _prune_new_failures,
     _read_projection_scales,
     _read_full_view_projection,
     probe_world,
     read_snapshot,
-    read_snapshot_with_fallback,
     reset_frame_cache,
     valid_position,
 )
+from cotw.scoring_data import (  # noqa: E402
+    ScoringRange,
+    ScoringTable,
+    active_scoring_table,
+)
 from cotw.species import parse_species, parse_species_info  # noqa: E402
 from cotw.trophy import grade_for, is_great_one, thresholds  # noqa: E402
-from cotw.win32 import ReadError  # noqa: E402
+from cotw.win32 import (  # noqa: E402
+    WS_CAPTION,
+    WS_MAXIMIZE,
+    WS_POPUP,
+    ReadError,
+    WindowRect,
+    fullscreen_from_window_state,
+)
 
 
 class FakeProcess:
@@ -72,10 +114,22 @@ class FakeProcess:
 
     def read(self, address: int, size: int) -> bytes:
         end = address + size
-        for start, data in self.chunks:
-            if start <= address and end <= start + len(data):
-                return data[address - start : end - start]
-        raise RuntimeError(f"unmapped {address:#x}+{size:#x}")
+        if size <= 0:
+            return b""
+        buffer = bytearray(size)
+        covered = bytearray(size)
+        for start, chunk in self.chunks:
+            chunk_start = max(address, start)
+            chunk_end = min(end, start + len(chunk))
+            if chunk_start < chunk_end:
+                left = chunk_start - address
+                right = chunk_end - address
+                data_offset = chunk_start - start
+                buffer[left:right] = chunk[data_offset : data_offset + right - left]
+                covered[left:right] = b"\x01" * (right - left)
+        if not all(covered):
+            raise RuntimeError(f"unmapped {address:#x}+{size:#x}")
+        return bytes(buffer)
 
     def try_read(self, address: int, size: int):
         try:
@@ -98,6 +152,13 @@ def q(value: int) -> bytes:
     return struct.pack("<Q", value)
 
 
+def plant_anchor(pm, entity: int, position: tuple[float, float, float]) -> None:
+    owner = 0x300000000 + (entity & 0xFFFFFF)
+    pm.add(entity + 0x10, b"\x00" * 0x200)
+    pm.add(entity + DEFAULT_OFFSETS["entity_anchor_link"], q(owner))
+    pm.add(owner + DEFAULT_OFFSETS["entity_anchor_rva"], struct.pack("<3f", *position))
+
+
 class SpeciesTests(unittest.TestCase):
     def test_common_path(self):
         name, sex, bird = parse_species(b"animals/whitetail_deer/whitetail_deer_male\x00")
@@ -111,18 +172,256 @@ class SpeciesTests(unittest.TestCase):
         self.assertEqual(sex, "♀")
         self.assertTrue(bird)
 
-    def test_species_info_exposes_catalogue_key(self):
+    def test_species_info_exposes_scoring_key(self):
         info = parse_species_info(b"animals/mule_deer/mule_deer_male\x00")
         self.assertEqual(info.key, "mule_deer")
         self.assertEqual(info.name, "骡鹿")
         self.assertEqual(info.sex, "♂")
         self.assertFalse(info.is_bird)
 
-    def test_unknown_still_readable(self):
+    def test_unknown_without_hash_returns_unknown_name(self):
         name, sex, bird = parse_species(b"animals/mystery_beast/mystery_beast\x00")
-        self.assertEqual(name, "Mystery Beast")
+        self.assertEqual(name, "未知物种")
         self.assertIsNone(sex)
         self.assertFalse(bird)
+
+    def test_aliases_and_sex_suffixes_resolve_scoring_names(self):
+        info = parse_species_info(
+            b"animals/white_tailed_deer/white_tailed_deer_male.rtpc\x00"
+        )
+        self.assertEqual(info.key, "whitetail_deer")
+        self.assertEqual(info.name, "白尾鹿")
+        self.assertEqual(info.sex, "♂")
+
+        info = parse_species_info(b"animals/merriam_turkey/merriam_turkey_female\x00")
+        self.assertEqual(info.key, "wild_turkey")
+        self.assertEqual(info.name, "大平原火鸡")
+        self.assertEqual(info.sex, "♀")
+
+        info = parse_species_info(b"animals/fallow-deer-female\x00")
+        self.assertEqual(info.key, "fallow_deer")
+        self.assertEqual(info.name, "黄鹿")
+        self.assertEqual(info.sex, "♀")
+
+    def test_all_scoring_species_resolve_to_chinese_names(self):
+        table = active_scoring_table()
+        for key in table.species_keys:
+            with self.subTest(key=key):
+                info = parse_species_info(
+                    f"animals/{key}/{key}_male".encode("ascii")
+                )
+                self.assertEqual(info.key, key)
+                self.assertEqual(info.name, table.chinese_name_for(key))
+                self.assertTrue(
+                    any("\u4e00" <= char <= "\u9fff" for char in info.name)
+                )
+
+
+class NameTableTests(unittest.TestCase):
+    def test_round_trip_preserves_metadata_and_special_text(self):
+        with tempfile.TemporaryDirectory() as directory:
+            path = Path(directory) / "name_table.tsv"
+            table = NameTable(
+                records={
+                    0x430803D2: NameRecord("", "WHITETAIL DEER", "白尾鹿"),
+                    0x12345678: NameRecord(
+                        "",
+                        'LINE ONE\tTAB\nLINE TWO "QUOTED"',
+                        "中文\t制表\n换行",
+                    ),
+                },
+                game_version="3413561",
+                archives_version="3412188",
+                source="archives_win64/game75.arc::settings/hp_settings/string_ids.stringlookup",
+                generated_at="2026-12-21T19:00:00+08:00",
+            )
+            save_name_table(path, table)
+            loaded = load_name_table(path)
+        self.assertEqual(loaded.game_version, table.game_version)
+        self.assertEqual(loaded.archives_version, table.archives_version)
+        self.assertEqual(loaded.source, table.source)
+        self.assertEqual(loaded.generated_at, table.generated_at)
+        self.assertEqual(loaded.records[0x430803D2], table.records[0x430803D2])
+        self.assertEqual(loaded.records[0x12345678], table.records[0x12345678])
+
+    def test_runtime_table_keys_are_restored_from_reference(self):
+        runtime = NameTable(
+            records={
+                0x430803D2: NameRecord("", "WHITETAIL DEER", "白尾鹿")
+            }
+        )
+        reference = NameTable(
+            records={
+                0x430803D2: NameRecord("whitetail_deer", "WHITETAIL DEER", "白尾鹿")
+            }
+        )
+        merged = merge_reference_keys(runtime, reference)
+        self.assertEqual(merged.records[0x430803D2].key, "whitetail_deer")
+        self.assertEqual(merged.records[0x430803D2].chinese, "白尾鹿")
+
+    def test_reference_class_is_loaded_and_merged_into_runtime_table(self):
+        with tempfile.TemporaryDirectory() as directory:
+            path = Path(directory) / "reference.tsv"
+            path.write_text(
+                "hash\tkey\tenglish\tchinese\tclass\n"
+                "430803d2\twhitetail_deer\tWHITETAIL DEER\t白尾鹿\t6\n",
+                encoding="utf-8",
+            )
+            reference = load_name_table(path)
+            self.assertEqual(reference.records[0x430803D2].hunt_class, 6)
+            runtime = NameTable(
+                records={
+                    0x430803D2: NameRecord("", "WHITETAIL DEER", "白尾鹿")
+                }
+            )
+            merged = merge_reference_keys(runtime, reference)
+            self.assertEqual(merged.records[0x430803D2].hunt_class, 6)
+        with patch("cotw.names._active_table", merged):
+            info = parse_species_info(
+                b"animals/whitetail_deer/whitetail_deer\x00", 0x430803D2
+            )
+        self.assertEqual(info.hunt_class, 6)
+
+    def test_species_hash_name_overrides_ragdoll_resource_path(self):
+        table = NameTable(
+            records={
+                0x430803D2: NameRecord("whitetail_deer", "WHITETAIL DEER", "白尾鹿")
+            }
+        )
+        raw = (
+            b"animations/hp_ragdoll/animals/whitetail/"
+            b"whitetail_ragdoll_internal_organs_100.ragdoll\x00"
+        )
+        with patch("cotw.names._active_table", table):
+            info = parse_species_info(raw, 0x430803D2)
+        self.assertEqual(info.name, "白尾鹿")
+        self.assertEqual(info.key, "whitetail_deer")
+        self.assertNotIn("ragdoll", info.name.lower())
+
+    def test_missing_hash_uses_unknown_label_and_logs_once(self):
+        table = NameTable(records={})
+        raw = (
+            b"animations/hp_ragdoll/animals/moose/moose_internal_ragdoll_100.ragdoll\x00"
+        )
+        with tempfile.TemporaryDirectory() as directory:
+            log_path = Path(directory) / "unknown.log"
+            with patch("cotw.names._active_table", table), patch(
+                "cotw.names.UNKNOWN_SPECIES_LOG_PATH", str(log_path)
+            ):
+                fallback = parse_species_info(raw, 0x7FEDCBA9)
+                repeated = parse_species_info(raw, 0x7FEDCBA9)
+                unknown = parse_species_info(
+                    b"animations/unknown/unknown_ragdoll\x00", 0x7FEDCBA8
+                )
+                lines = log_path.read_text(encoding="utf-8").splitlines()
+        self.assertEqual(fallback.key, "moose")
+        self.assertEqual(fallback.name, "未知物种 #7fedcba9")
+        self.assertEqual(repeated.name, fallback.name)
+        self.assertEqual(unknown.name, "未知物种 #7fedcba8")
+        self.assertEqual(
+            sum("name_hash=0x7fedcba9" in line for line in lines), 1
+        )
+        self.assertTrue(any("fallback_key=moose" in line for line in lines))
+
+
+class GameDataTests(unittest.TestCase):
+    TEST_NAME_HASH = 0x12345678
+
+    @classmethod
+    def _make_adf(cls) -> bytes:
+        english = "WHITETAIL DEER"
+        chinese = "白尾鹿"
+        text_blob = (english + "\0" + chinese + "\0").encode("utf-8")
+        english_offset = 0
+        chinese_offset = len(english.encode("utf-8")) + 1
+
+        languages_offset = 32
+        language_count = 2
+        pairs_offset = languages_offset + language_count * 32
+        text_offset = pairs_offset + language_count * 8
+        buffer = bytearray(text_offset + len(text_blob))
+        struct.pack_into("<3I", buffer, 0, languages_offset, 16, language_count)
+        struct.pack_into("<3I", buffer, 16, text_offset, 16, len(text_blob))
+        for index, string_offset in enumerate((english_offset, chinese_offset)):
+            language_base = languages_offset + index * 32
+            struct.pack_into("<3I", buffer, language_base, pairs_offset + index * 8, 16, 1)
+            struct.pack_into(
+                "<II", buffer, pairs_offset + index * 8, cls.TEST_NAME_HASH, string_offset
+            )
+        buffer[text_offset:text_offset + len(text_blob)] = text_blob
+
+        instance_offset = 96
+        instance_size = len(buffer)
+        instance_table_offset = instance_offset + instance_size
+        adf = bytearray(instance_table_offset + 24)
+        adf[0:4] = b" FDA"
+        struct.pack_into(
+            "<10I",
+            adf,
+            4,
+            4,
+            1,
+            instance_table_offset,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            len(adf),
+        )
+        adf[instance_offset:instance_offset + instance_size] = buffer
+        struct.pack_into(
+            "<4I", adf, instance_table_offset, 0, 0xC7254276, instance_offset, instance_size
+        )
+        return bytes(adf)
+
+    def test_version_tab_and_adf_localization_extraction(self):
+        with tempfile.TemporaryDirectory() as directory:
+            game_dir = Path(directory)
+            archives_dir = game_dir / "archives_win64"
+            archives_dir.mkdir()
+            (game_dir / "versions.77.txt").write_text(
+                json.dumps({"code_final": "1234567", "archives": "7654321"}),
+                encoding="utf-8",
+            )
+            adf = self._make_adf()
+            tab_data = (
+                b"TAB\0"
+                + struct.pack("<HHI", 2, 1, 4096)
+                + struct.pack("<III", hash32(LOCALIZATION_VPATH), 0, len(adf))
+            )
+            (archives_dir / "game1.tab").write_bytes(tab_data)
+            (archives_dir / "game1.arc").write_bytes(adf)
+            game_exe = game_dir / "theHunterCotW_F.exe"
+
+            version = read_game_version(game_exe)
+            arc_path, offset, size = locate_localization_file(game_dir)
+            localization = extract_localization(
+                game_exe, {self.TEST_NAME_HASH: ("WHITETAIL DEER", "白尾鹿")}
+            )
+            table = build_name_table(
+                localization.english,
+                localization.chinese,
+                game_version=localization.game_version.code_final,
+                archives_version=localization.game_version.archives,
+                source=localization.source,
+                generated_at="2026-12-21T19:00:00+08:00",
+                keys={self.TEST_NAME_HASH: "whitetail_deer"},
+            )
+
+        self.assertEqual(version.code_final, "1234567")
+        self.assertEqual(version.archives, "7654321")
+        self.assertEqual(arc_path.name, "game1.arc")
+        self.assertEqual(offset, 0)
+        self.assertEqual(size, len(adf))
+        self.assertEqual(localization.english[self.TEST_NAME_HASH], "WHITETAIL DEER")
+        self.assertEqual(localization.chinese[self.TEST_NAME_HASH], "白尾鹿")
+        self.assertEqual(table.game_version, "1234567")
+        self.assertEqual(table.archives_version, "7654321")
+        self.assertEqual(table.records[self.TEST_NAME_HASH].key, "whitetail_deer")
+        self.assertEqual(table.records[self.TEST_NAME_HASH].chinese, "白尾鹿")
+        self.assertIn("game1.arc", localization.source)
 
 
 class ProjectionTests(unittest.TestCase):
@@ -213,7 +512,7 @@ class ReaderTests(unittest.TestCase):
         pm.add(world + 0xB8, q(manager))
         pm.add(manager + 0x28, q(begin) + q(begin + 8))
         pm.add(begin, q(entity))
-        pm.add(entity + 0x148, struct.pack("<3f", 100.0, 20.0, -50.0))
+        plant_anchor(pm, entity, (100.0, 20.0, -50.0))
         pm.add(entity + 0x28, q(species))
         pm.add(species + 0xC0, q(path))
         pm.add(path, b"animals/mule_deer/mule_deer_male\x00" + b"\x00" * 160)
@@ -224,6 +523,34 @@ class ReaderTests(unittest.TestCase):
         self.assertEqual(probe.valid, 1)
         self.assertEqual(probe.sample, ["骡鹿"])
 
+    def test_probe_world_still_counts_unknown_name_hash(self):
+        pm = FakeProcess()
+        world = 0x200000000
+        manager = 0x200001000
+        begin = 0x200002000
+        entity = 0x200003000
+        species = 0x200004000
+        path = 0x200005000
+        pm.add(pm.base + 0x1000, q(world))
+        pm.add(world + 0xB8, q(manager))
+        pm.add(manager + 0x28, q(begin) + q(begin + 8))
+        pm.add(begin, q(entity))
+        plant_anchor(pm, entity, (100.0, 20.0, -50.0))
+        pm.add(entity + 0x28, q(species))
+        pm.add(species + 0xC0, q(path))
+        pm.add(species + 0x08, struct.pack("<I", 0xDEADBEEF))
+        pm.add(path, b"animals/mule_deer/mule_deer_male\x00" + b"\x00" * 160)
+        with tempfile.TemporaryDirectory() as directory, patch(
+            "cotw.names._active_table", NameTable(records={})
+        ), patch(
+            "cotw.names.UNKNOWN_SPECIES_LOG_PATH",
+            str(Path(directory) / "unknown.log"),
+        ):
+            probe = probe_world(pm, 0x1000)
+        self.assertIsNotNone(probe)
+        self.assertEqual(probe.valid, 1)
+        self.assertEqual(probe.sample, [])
+
     def test_probe_world_rejects_bad_vector(self):
         pm = FakeProcess()
         world = 0x200000000
@@ -233,6 +560,19 @@ class ReaderTests(unittest.TestCase):
         pm.add(manager + 0x28, q(0x200002000) + q(0x200001800))  # end < begin
 
         self.assertIsNone(probe_world(pm, 0x1000))
+
+    def test_prune_new_failures_removes_stale_entries(self):
+        now = 1000.0
+        recent = now - NEW_ANIMAL_RETRY_SECONDS / 2.0
+        expired = now - NEW_ANIMAL_RETRY_SECONDS
+        failed = {
+            1: recent,
+            2: recent,
+            3: recent,
+            4: expired,
+        }
+        _prune_new_failures(failed, {1, 2, 4}, {2: object()}, now)
+        self.assertEqual(set(failed), {1})
 
 
 class ScanTests(unittest.TestCase):
@@ -272,7 +612,7 @@ class ScanTests(unittest.TestCase):
         pm.add(world + 0xB8, q(manager))
         pm.add(manager + 0x28, q(begin) + q(begin + 8))
         pm.add(begin, q(entity))
-        pm.add(entity + 0x148, struct.pack("<3f", 100.0, 20.0, -50.0))
+        plant_anchor(pm, entity, (100.0, 20.0, -50.0))
         pm.add(entity + 0x28, q(species))
         pm.add(species + 0xC0, q(path))
         pm.add(path, b"animals/mule_deer/mule_deer_male\x00" + b"\x00" * 160)
@@ -368,26 +708,62 @@ class TrophyTests(unittest.TestCase):
 
 
 class ReaderDataTests(unittest.TestCase):
-    def _animal_process(self, path: bytes, flags: int, weight: float, score: float):
+    def _animal_process(
+        self,
+        path: bytes,
+        flags: int,
+        weight: float,
+        score: float,
+        name_hash: int | None = None,
+        position: tuple[float, float, float] = (0.0, 1.0, 20.0),
+    ):
         pm = FakeProcess()
         entity = 0x200003000
         species = 0x200004000
         path_address = 0x200005000
-        pm.add(entity + 0x148, struct.pack("<3f", 0.0, 1.0, 20.0))
+        plant_anchor(pm, entity, position)
         pm.add(entity + 0x28, q(species))
         pm.add(species + 0xC0, q(path_address))
         pm.add(path_address, path.ljust(160, b"\x00")[:160])
+        if name_hash is not None:
+            pm.add(
+                species + DEFAULT_OFFSETS["species_name_hash"],
+                struct.pack("<I", name_hash),
+            )
         pm.add(entity + 0xD4, struct.pack("<I", flags))
         pm.add(entity + 0x178, struct.pack("<2f", 100.0, 100.0))
         pm.add(entity + 0xE0, b"\x00")
         pm.add(entity + 0x19C, struct.pack("<2f", weight, score))
         return pm, entity
 
-    def test_reads_chinese_name_sex_weight_score_and_grade(self):
+    def test_high_bird_anchor_is_used_without_vertical_limit(self):
         pm, entity = self._animal_process(
-            b"animals/whitetail_deer/whitetail_deer_male\x00", flags=0, weight=70.0, score=200.0
+            b"birds/canada_goose/canada_goose\x00",
+            flags=2,
+            weight=4.5,
+            score=0.0,
+            position=(0.4, 94.0, 20.2),
         )
         animal = _parse_animal(pm, entity, (0.0, 0.0, 0.0))
+        self.assertIsNotNone(animal)
+        self.assertTrue(animal.is_bird)
+        self.assertAlmostEqual(animal.position[1], 94.0, places=3)
+
+    def test_reads_chinese_name_sex_weight_score_and_grade(self):
+        pm, entity = self._animal_process(
+            b"animals/whitetail_deer/whitetail_deer_male\x00",
+            flags=0,
+            weight=70.0,
+            score=200.0,
+            name_hash=0x430803D2,
+        )
+        table = NameTable(
+            records={
+                0x430803D2: NameRecord("whitetail_deer", "WHITETAIL DEER", "白尾鹿")
+            }
+        )
+        with patch("cotw.names._active_table", table):
+            animal = _parse_animal(pm, entity, (0.0, 0.0, 0.0))
         self.assertIsNotNone(animal)
         self.assertEqual(animal.name, "白尾鹿")
         self.assertEqual(animal.sex, "♂")
@@ -396,11 +772,50 @@ class ReaderDataTests(unittest.TestCase):
         self.assertAlmostEqual(animal.trophy_score, 200.0, places=4)
         self.assertEqual(animal.grade, "金")
 
+    def test_species_hash_name_is_readable_without_resource_path(self):
+        pm = FakeProcess()
+        entity = 0x200003000
+        species = 0x200004000
+        plant_anchor(pm, entity, (0.0, 1.0, 20.0))
+        pm.add(entity + 0x28, q(species))
+        pm.add(
+            species + DEFAULT_OFFSETS["species_name_hash"],
+            struct.pack("<I", 0x430803D2),
+        )
+        pm.add(entity + 0xD4, struct.pack("<I", 0))
+        pm.add(entity + 0x178, struct.pack("<2f", 100.0, 100.0))
+        pm.add(entity + 0xE0, b"\x00")
+        pm.add(entity + 0x19C, struct.pack("<2f", 70.0, 200.0))
+        hunt_class = 6
+        table = NameTable(
+            records={
+                0x430803D2: NameRecord(
+                    "whitetail_deer", "WHITETAIL DEER", "白尾鹿", hunt_class
+                )
+            }
+        )
+        with patch("cotw.names._active_table", table):
+            animal = _parse_animal(pm, entity, (0.0, 0.0, 0.0))
+        self.assertIsNotNone(animal)
+        self.assertEqual(animal.name, "白尾鹿")
+        self.assertEqual(animal.species_key, "whitetail_deer")
+        self.assertEqual(animal.hunt_class, hunt_class)
+
     def test_flags_fill_female_and_unscored_animal_has_no_grade(self):
         pm, entity = self._animal_process(
-            b"animals/whitetail_deer/whitetail_deer\x00", flags=2, weight=45.0, score=0.0
+            b"animals/whitetail_deer/whitetail_deer\x00",
+            flags=2,
+            weight=45.0,
+            score=0.0,
+            name_hash=0x430803D2,
         )
-        animal = _parse_animal(pm, entity, (0.0, 0.0, 0.0))
+        table = NameTable(
+            records={
+                0x430803D2: NameRecord("whitetail_deer", "WHITETAIL DEER", "白尾鹿")
+            }
+        )
+        with patch("cotw.names._active_table", table):
+            animal = _parse_animal(pm, entity, (0.0, 0.0, 0.0))
         self.assertIsNotNone(animal)
         self.assertEqual(animal.sex, "♀")
         self.assertEqual(animal.label, "白尾鹿♀")
@@ -410,55 +825,39 @@ class ReaderDataTests(unittest.TestCase):
         pm, entity = self._animal_process(
             b"animals/whitetail_deer/whitetail_deer_male\x00", flags=0, weight=70.0, score=200.0
         )
+        hp_address = entity + DEFAULT_OFFSETS["entity_hp_max"]
         original_read = pm.read
 
         def failing_read(address: int, size: int) -> bytes:
-            if address == entity + 0x178:
+            if address <= hp_address < address + size:
                 raise ReadError("模拟血量读取失败")
             return original_read(address, size)
 
         pm.read = failing_read
         self.assertIsNone(_parse_animal(pm, entity, (0.0, 0.0, 0.0)))
 
-    def test_flying_bird_keeps_high_model_anchor(self):
-        pm, entity = self._animal_process(
-            b"birds/canada_goose/canada_goose\x00", flags=2, weight=4.5, score=0.0
+    def test_species_hash_name_wins_over_ragdoll_path(self):
+        raw = (
+            b"animations/hp_ragdoll/animals/whitetail/"
+            b"whitetail_ragdoll_internal_organs_100.ragdoll\x00"
         )
-        anchor = 0x200006000
-        pm.add(entity + 0x10, q(anchor))
-        pm.add(anchor + 0x30, struct.pack("<3f", 0.4, 94.0, 20.2))
-        animal = _parse_animal(pm, entity, (0.0, 0.0, 0.0))
-        self.assertIsNotNone(animal)
-        self.assertTrue(animal.is_bird)
-        self.assertIsNotNone(animal.anchor_position)
-        self.assertAlmostEqual(animal.anchor_position[1], 94.0, places=3)
-
-    def test_dead_animal_uses_model_anchor_above_ground_position(self):
-        pm, entity = self._animal_process(
-            b"animals/roe_deer/roe_deer\x00", flags=2, weight=20.0, score=0.0
+        pm, entity = self._animal_process(raw, flags=0, weight=70.0, score=200.0)
+        species = 0x200004000
+        pm.add(
+            species + DEFAULT_OFFSETS["species_name_hash"],
+            struct.pack("<I", 0x430803D2),
         )
-        pm.chunks = [(address, data) for address, data in pm.chunks if address != entity + 0xE0]
-        pm.add(entity + 0xE0, b"\x08")
-        anchor = 0x200007000
-        pm.add(entity + 0x10, q(anchor))
-        pm.add(anchor + 0x30, struct.pack("<3f", 0.1, 3.55, 20.2))
-        animal = _parse_animal(pm, entity, (0.0, 0.0, 0.0))
-        self.assertIsNotNone(animal)
-        self.assertFalse(animal.alive)
-        self.assertIsNotNone(animal.anchor_position)
-        self.assertAlmostEqual(animal.anchor_position[1], 3.55, places=3)
-
-    def test_live_non_bird_rejects_far_vertical_anchor(self):
-        pm, entity = self._animal_process(
-            b"animals/whitetail_deer/whitetail_deer_male\x00", flags=0, weight=70.0, score=200.0
+        table = NameTable(
+            records={
+                0x430803D2: NameRecord("whitetail_deer", "WHITETAIL DEER", "白尾鹿")
+            }
         )
-        anchor = 0x200008000
-        pm.add(entity + 0x10, q(anchor))
-        pm.add(anchor + 0x30, struct.pack("<3f", 0.1, 40.0, 20.2))
-        animal = _parse_animal(pm, entity, (0.0, 0.0, 0.0))
+        with patch("cotw.names._active_table", table):
+            animal = _parse_animal(pm, entity, (0.0, 0.0, 0.0))
         self.assertIsNotNone(animal)
-        self.assertTrue(animal.alive)
-        self.assertIsNone(animal.anchor_position)
+        self.assertEqual(animal.name, "白尾鹿")
+        self.assertEqual(animal.species_key, "whitetail_deer")
+        self.assertEqual(animal.grade, "金")
 
 
 class FovProjectionTests(unittest.TestCase):
@@ -660,6 +1059,15 @@ class SnapshotConsistencyTests(unittest.TestCase):
         path = 0x200005000
 
         pm.add(pm.base + DEFAULT_OFFSETS["world_rva"], q(world))
+        projection_start = min(
+            DEFAULT_OFFSETS[key]
+            for key in ("camera_rva", "view_rva", "proj_rva", "viewproj_rva")
+        )
+        projection_end = max(
+            DEFAULT_OFFSETS[key] + 64
+            for key in ("camera_rva", "view_rva", "proj_rva", "viewproj_rva")
+        )
+        pm.add(pm.base + projection_start, b"\x00" * (projection_end - projection_start))
         pm.add(pm.base + DEFAULT_OFFSETS["camera_rva"], struct.pack("<3f", 0.0, 0.0, 0.0))
         pm.add(pm.base + DEFAULT_OFFSETS["view_rva"], _identity_view_bytes())
         pm.add(pm.base + DEFAULT_OFFSETS["proj_rva"], _projection_bytes(0.5625, 1.0))
@@ -667,7 +1075,7 @@ class SnapshotConsistencyTests(unittest.TestCase):
         pm.add(world + DEFAULT_OFFSETS["world_manager"], q(manager))
         pm.add(manager + 0x28, q(begin) + q(begin + 8))
         pm.add(begin, q(entity))
-        pm.add(entity + DEFAULT_OFFSETS["entity_position"], struct.pack("<3f", 0.0, 1.0, 20.0))
+        plant_anchor(pm, entity, (0.0, 1.0, 20.0))
         pm.add(entity + DEFAULT_OFFSETS["entity_species"], q(species))
         pm.add(species + DEFAULT_OFFSETS["species_path"], q(path))
         pm.add(path, b"animals/whitetail_deer/whitetail_deer_male\x00".ljust(160, b"\x00"))
@@ -677,7 +1085,7 @@ class SnapshotConsistencyTests(unittest.TestCase):
         pm.add(entity + DEFAULT_OFFSETS["entity_weight"], struct.pack("<2f", 70.0, 200.0))
         return pm, entity
 
-    def _read(self, pm, offsets=None, auto_fov=True):
+    def _read(self, pm, offsets=None, auto_fov=True, requirements=None, cache=None):
         return read_snapshot(
             pm,
             offsets or DEFAULT_OFFSETS,
@@ -687,6 +1095,8 @@ class SnapshotConsistencyTests(unittest.TestCase):
             auto_fov=auto_fov,
             manual_fov=60.0,
             aspect=16.0 / 9.0,
+            cache=cache,
+            requirements=requirements,
         )
 
     def _install_change_during_animal_read(self, pm, entity, target_address):
@@ -695,7 +1105,7 @@ class SnapshotConsistencyTests(unittest.TestCase):
 
         def moving_read(address, size):
             data = original_read(address, size)
-            if address == entity + DEFAULT_OFFSETS["entity_position"] and not changed[0]:
+            if address == entity + DEFAULT_OFFSETS["entity_anchor_link"] and not changed[0]:
                 changed[0] = True
                 pm.chunks = [
                     (chunk_address, bytes([chunk[0] ^ 1]) + chunk[1:] if chunk_address == target_address else chunk)
@@ -706,6 +1116,17 @@ class SnapshotConsistencyTests(unittest.TestCase):
         pm.read = moving_read
         return changed
 
+    def _record_reads(self, pm):
+        events = []
+        original_read = pm.read
+
+        def recording_read(address, size):
+            events.append((address, size))
+            return original_read(address, size)
+
+        pm.read = recording_read
+        return events
+
     def test_coherent_snapshot_is_returned(self):
         reset_frame_cache()
         pm, _entity = self._process()
@@ -714,48 +1135,174 @@ class SnapshotConsistencyTests(unittest.TestCase):
         self.assertEqual(snapshot.fov_source, "live")
         self.assertEqual(len(snapshot.animals), 1)
 
-    def test_used_buffer_or_pointer_change_during_animal_read_is_rejected(self):
-        candidates = (
-            ("viewproj_rva", None),
-            ("view_rva", None),
-            ("camera_rva", None),
-            ("world_rva", None),
+    def test_projection_and_list_are_each_read_once(self):
+        reset_frame_cache()
+        pm, entity = self._process()
+        events = self._record_reads(pm)
+        snapshot = self._read(pm)
+        self.assertIsNotNone(snapshot)
+        self.assertEqual(len(snapshot.animals), 1)
+        projection_start = pm.base + min(
+            DEFAULT_OFFSETS[key]
+            for key in ("camera_rva", "view_rva", "proj_rva", "viewproj_rva")
         )
-        for key, _unused in candidates:
-            with self.subTest(key=key):
-                reset_frame_cache()
-                pm, entity = self._process()
-                address = pm.base + DEFAULT_OFFSETS[key]
-                changed = self._install_change_during_animal_read(pm, entity, address)
-                self.assertIsNone(self._read(pm))
-                self.assertTrue(changed[0])
+        projection_end = pm.base + max(
+            DEFAULT_OFFSETS[key] + 64
+            for key in ("camera_rva", "view_rva", "proj_rva", "viewproj_rva")
+        )
+        self.assertEqual(
+            sum(
+                1
+                for read_address, size in events
+                if read_address < projection_end
+                and read_address + size > projection_start
+            ),
+            1,
+        )
+        self.assertEqual(
+            sum(
+                1
+                for read_address, size in events
+                if read_address == 0x200001000 + 0x28 and size == 16
+            ),
+            1,
+        )
+        self.assertEqual(
+            sum(
+                1
+                for read_address, size in events
+                if read_address == 0x200002000 and size == 8
+            ),
+            1,
+        )
+        entity_start = entity + DEFAULT_OFFSETS["entity_anchor_link"]
+        entity_end = entity + DEFAULT_OFFSETS["entity_weight"] + 8
+        self.assertEqual(
+            sum(
+                1
+                for read_address, size in events
+                if read_address < entity_end and read_address + size > entity_start
+            ),
+            1,
+        )
 
+    def test_unchecked_fields_are_not_read(self):
         reset_frame_cache()
         pm, entity = self._process()
-        changed = self._install_change_during_animal_read(pm, entity, 0x200002000)
-        self.assertIsNone(self._read(pm))
-        self.assertTrue(changed[0])
-
-    def test_fallback_retries_after_rejected_frame(self):
-        reset_frame_cache()
-        pm, entity = self._process()
-        viewproj_address = pm.base + DEFAULT_OFFSETS["viewproj_rva"]
-        changed = self._install_change_during_animal_read(pm, entity, viewproj_address)
-        snapshot = read_snapshot_with_fallback(
+        events = self._record_reads(pm)
+        snapshot = self._read(
             pm,
-            DEFAULT_OFFSETS,
-            800.0,
-            False,
-            True,
-            attempts=2,
-            auto_fov=True,
-            manual_fov=60.0,
-            aspect=16.0 / 9.0,
+            requirements=ReadRequirements(
+                species=False, sex=False, vitals=False, stats=False
+            ),
         )
         self.assertIsNotNone(snapshot)
-        self.assertTrue(changed[0])
         self.assertEqual(len(snapshot.animals), 1)
-        self.assertEqual(snapshot.matrix, self._read(pm).matrix)
+        animal = snapshot.animals[0]
+        self.assertEqual(animal.name, "")
+        self.assertIsNone(animal.sex)
+        self.assertIsNone(animal.hp)
+        self.assertIsNone(animal.weight_kg)
+        for key in (
+            "entity_species",
+            "entity_flags",
+            "entity_hp_max",
+            "entity_lifecycle",
+            "entity_weight",
+        ):
+            address = entity + DEFAULT_OFFSETS[key]
+            self.assertFalse(
+                any(read_address == address for read_address, _size in events),
+                key,
+            )
+
+    def test_cached_snapshot_does_not_read_unchecked_fields(self):
+        reset_frame_cache()
+        pm, entity = self._process()
+        events = self._record_reads(pm)
+        cache = {}
+        minimal = ReadRequirements(species=False, sex=False, vitals=False, stats=False)
+        snapshot = None
+        for _ in range(3):
+            snapshot = self._read(pm, requirements=minimal, cache=cache)
+        self.assertIsNotNone(snapshot)
+        self.assertEqual(len(snapshot.animals), 1)
+        for key in (
+            "entity_species",
+            "entity_flags",
+            "entity_hp_max",
+            "entity_lifecycle",
+            "entity_weight",
+        ):
+            address = entity + DEFAULT_OFFSETS[key]
+            self.assertFalse(
+                any(read_address == address for read_address, _size in events),
+                key,
+            )
+
+    def test_new_pointer_is_parsed_immediately(self):
+        reset_frame_cache()
+        pm, _entity = self._process()
+        cache = {}
+        snapshot = self._read(pm, requirements=ReadRequirements(), cache=cache)
+        self.assertIsNotNone(snapshot)
+        self.assertEqual(len(snapshot.animals), 1)
+
+    def test_stats_requirement_reads_only_its_dependencies(self):
+        reset_frame_cache()
+        pm, entity = self._process()
+        events = self._record_reads(pm)
+        snapshot = self._read(
+            pm,
+            requirements=ReadRequirements(
+                species=False, sex=False, vitals=False, stats=True
+            ),
+        )
+        self.assertIsNotNone(snapshot)
+        self.assertEqual(len(snapshot.animals), 1)
+        animal = snapshot.animals[0]
+        self.assertEqual(animal.species_key, "whitetail_deer")
+        self.assertEqual(animal.sex, "♂")
+        self.assertEqual(animal.weight_kg, 70.0)
+        for key in ("entity_lifecycle", "entity_hp_max"):
+            address = entity + DEFAULT_OFFSETS[key]
+            self.assertFalse(
+                any(
+                    read_address <= address < read_address + size
+                    for read_address, size in events
+                ),
+                key,
+            )
+
+    def test_animal_fields_refresh_after_requirement_changes(self):
+        reset_frame_cache()
+        pm, _entity = self._process()
+        cache = {}
+        minimal = ReadRequirements(species=False, sex=False, vitals=False, stats=False)
+        self._read(pm, requirements=minimal, cache=cache)
+        second = self._read(pm, requirements=minimal, cache=cache)
+        self.assertIsNotNone(second)
+        self.assertEqual(len(second.animals), 1)
+        self.assertEqual(second.animals[0].name, "")
+        enabled = self._read(pm, requirements=ReadRequirements(), cache=cache)
+        self.assertIsNotNone(enabled)
+        self.assertEqual(len(enabled.animals), 1)
+        animal = enabled.animals[0]
+        self.assertEqual(animal.species_key, "whitetail_deer")
+        self.assertEqual(animal.sex, "♂")
+        self.assertEqual(animal.hp, 100.0)
+        self.assertEqual(animal.weight_kg, 70.0)
+
+    def test_mid_frame_changes_do_not_reject_snapshot(self):
+        reset_frame_cache()
+        pm, entity = self._process()
+        address = pm.base + DEFAULT_OFFSETS["viewproj_rva"]
+        changed = self._install_change_during_animal_read(pm, entity, address)
+        snapshot = self._read(pm)
+        self.assertIsNotNone(snapshot)
+        self.assertEqual(len(snapshot.animals), 1)
+        self.assertEqual(snapshot.fov_source, "live")
+        self.assertTrue(changed[0])
 
     def test_live_projection_does_not_require_legacy_view_rva(self):
         reset_frame_cache()
@@ -776,6 +1323,36 @@ class SnapshotConsistencyTests(unittest.TestCase):
         self.assertTrue(changed[0])
 
 
+class CalibrationCacheTests(unittest.TestCase):
+    def test_round_trip_keeps_versions_and_offsets(self):
+        offsets = dict(DEFAULT_OFFSETS)
+        offsets["world_rva"] = 0x12345678
+        offsets["matrix_layout"] = "row"
+        cache = CalibrationCache(
+            adapted_game_version="3413561",
+            archives_version="3412188",
+            calibrated_at="2026-12-21T19:00:00+08:00",
+            offsets=offsets,
+        )
+        with tempfile.TemporaryDirectory() as directory:
+            path = Path(directory) / "calibration.json"
+            save_calibration_cache(path, cache)
+            loaded = load_calibration_cache(path)
+        self.assertEqual(loaded, cache)
+
+    def test_wrong_offset_type_is_rejected(self):
+        with tempfile.TemporaryDirectory() as directory:
+            path = Path(directory) / "calibration.json"
+            path.write_text(
+                '{"schema": 1, "adapted_game_version": "3413561", '
+                '"archives_version": "3412188", "calibrated_at": "", '
+                '"offsets": {"world_rva": "bad", "camera_rva": 1}}',
+                encoding="utf-8",
+            )
+            with self.assertRaises(CalibrationCacheError):
+                load_calibration_cache(path)
+
+
 class ConfigTests(unittest.TestCase):
     def test_defaults_and_old_keys_are_not_reused(self):
         with tempfile.TemporaryDirectory() as directory:
@@ -787,11 +1364,11 @@ class ConfigTests(unittest.TestCase):
                 )
             with patch("cotw.config.CONFIG_PATH", path):
                 cfg = Config.load()
-            self.assertEqual(cfg.config_version, 21)
+            self.assertEqual(cfg.config_version, 24)
             self.assertAlmostEqual(cfg.alpha_unscoped, 1.0)
             self.assertAlmostEqual(cfg.alpha_scoped, 0.8)
-            self.assertAlmostEqual(cfg.alpha_min_distance, 0.25)
-            self.assertEqual(cfg.target_fps, 60)
+            self.assertAlmostEqual(cfg.alpha_min_distance, 0.40)
+            self.assertEqual(cfg.target_fps, 120)
             self.assertFalse(cfg.window_topmost)
             self.assertTrue(cfg.show_grade)
             self.assertTrue(cfg.show_corpses)
@@ -805,6 +1382,9 @@ class ConfigTests(unittest.TestCase):
             self.assertTrue(cfg.group_targets)
             self.assertFalse(hasattr(cfg, "declutter"))
             self.assertFalse(hasattr(cfg, "max_edge_markers"))
+            self.assertAlmostEqual(cfg.max_distance, 500.0)
+            self.assertAlmostEqual(cfg.scale_max, 1.0)
+            self.assertAlmostEqual(cfg.scale_min, 0.6186379928315413)
 
     def test_load_creates_default_config_when_missing(self):
         with tempfile.TemporaryDirectory() as directory:
@@ -812,8 +1392,35 @@ class ConfigTests(unittest.TestCase):
             with patch("cotw.config.CONFIG_PATH", path):
                 cfg = Config.load()
             self.assertTrue(os.path.exists(path))
-            self.assertEqual(cfg.config_version, 21)
+            self.assertEqual(cfg.config_version, 24)
+            self.assertFalse(cfg.show_class)
+            self.assertTrue(cfg.show_score_percent)
+            self.assertTrue(cfg.show_alive)
             self.assertTrue(cfg.show_corpses)
+            self.assertAlmostEqual(cfg.alpha_min_distance, 0.50)
+            self.assertEqual(cfg.merge_threshold_level, 2)
+            self.assertEqual(cfg.animal_warm_limit, 60)
+            self.assertEqual(cfg.bird_warm_limit, 60)
+            self.assertEqual(cfg.target_fps, 120)
+
+    def test_version_22_config_migrates_prompt_style_defaults(self):
+        with tempfile.TemporaryDirectory() as directory:
+            path = os.path.join(directory, "config.json")
+            with open(path, "w", encoding="utf-8") as stream:
+                stream.write(
+                    '{"config_version": 22, "max_distance": 650.0, '
+                    '"alpha_unscoped": 0.5, "alpha_scoped": 0.4, '
+                    '"alpha_min_distance": 0.2, "scale_max": 2.0, "scale_min": 0.5}'
+                )
+            with patch("cotw.config.CONFIG_PATH", path):
+                cfg = Config.load()
+            self.assertEqual(cfg.config_version, 24)
+            self.assertAlmostEqual(cfg.max_distance, 500.0)
+            self.assertAlmostEqual(cfg.alpha_unscoped, 1.0)
+            self.assertAlmostEqual(cfg.alpha_scoped, 0.8)
+            self.assertAlmostEqual(cfg.alpha_min_distance, 0.40)
+            self.assertAlmostEqual(cfg.scale_max, 1.0)
+            self.assertAlmostEqual(cfg.scale_min, 0.6186379928315413)
 
     def test_save_round_trip_and_clamp(self):
         with tempfile.TemporaryDirectory() as directory:
@@ -822,6 +1429,9 @@ class ConfigTests(unittest.TestCase):
                 cfg = Config(
                     alpha_unscoped=0.7,
                     alpha_scoped=0.35,
+                    max_distance=650.0,
+                    scale_max=1.5,
+                    scale_min=0.7,
                     target_fps=90,
                     window_topmost=True,
                     show_grade=False,
@@ -831,6 +1441,9 @@ class ConfigTests(unittest.TestCase):
                 loaded = Config.load()
                 self.assertAlmostEqual(loaded.alpha_unscoped, 0.7)
                 self.assertAlmostEqual(loaded.alpha_scoped, 0.35)
+                self.assertAlmostEqual(loaded.max_distance, 650.0)
+                self.assertAlmostEqual(loaded.scale_max, 1.5)
+                self.assertAlmostEqual(loaded.scale_min, 0.7)
                 self.assertEqual(loaded.target_fps, 90)
                 self.assertTrue(loaded.window_topmost)
                 self.assertFalse(loaded.show_grade)
@@ -841,12 +1454,18 @@ class ConfigTests(unittest.TestCase):
                     alpha_scoped=2.0,
                     target_fps=75,
                     manual_fov=999.0,
+                    max_distance=50.0,
+                    scale_max=0.5,
+                    scale_min=1.5,
                 )
                 bad.clamp()
                 self.assertAlmostEqual(bad.alpha_unscoped, 0.10)
                 self.assertAlmostEqual(bad.alpha_scoped, 1.0)
-                self.assertEqual(bad.target_fps, 60)
+                self.assertEqual(bad.target_fps, 120)
                 self.assertAlmostEqual(bad.manual_fov, 120.0)
+                self.assertAlmostEqual(bad.max_distance, 100.0)
+                self.assertAlmostEqual(bad.scale_max, 1.0)
+                self.assertAlmostEqual(bad.scale_min, 1.0)
 
     def test_malformed_values_fall_back_per_field(self):
         with tempfile.TemporaryDirectory() as directory:
@@ -862,13 +1481,36 @@ class ConfigTests(unittest.TestCase):
                 cfg = Config.load()
             self.assertAlmostEqual(cfg.alpha_unscoped, 1.0)
             self.assertAlmostEqual(cfg.alpha_scoped, 0.8)
-            self.assertEqual(cfg.target_fps, 60)
+            self.assertEqual(cfg.target_fps, 120)
             self.assertFalse(cfg.window_topmost)
             self.assertAlmostEqual(cfg.manual_fov, 60.0)
             self.assertTrue(cfg.show_names)
             self.assertAlmostEqual(cfg.max_distance, 500.0)
             self.assertFalse(hasattr(cfg, "compass_labels"))
             self.assertEqual(cfg.label_size, 16)
+
+class FullscreenDetectionTests(unittest.TestCase):
+    def test_fullscreen_requires_borderless_window_covering_monitor(self):
+        monitor = WindowRect(0, 0, 1920, 1080)
+        fullscreen_client = WindowRect(0, 0, 1920, 1080)
+        self.assertTrue(
+            fullscreen_from_window_state(WS_POPUP, fullscreen_client, monitor)
+        )
+        self.assertFalse(
+            fullscreen_from_window_state(
+                WS_POPUP | WS_MAXIMIZE, fullscreen_client, monitor
+            )
+        )
+        self.assertFalse(
+            fullscreen_from_window_state(
+                WS_POPUP | WS_CAPTION, fullscreen_client, monitor
+            )
+        )
+        self.assertFalse(
+            fullscreen_from_window_state(
+                WS_POPUP, WindowRect(0, 31, 1920, 1017), monitor
+            )
+        )
 
 
 class SnapshotFreshnessTests(unittest.TestCase):
@@ -930,20 +1572,40 @@ class OverlayRenderTests(unittest.TestCase):
             self.assertGreater(image.getchannel("A").getextrema()[1], 0)
 
     def test_target_opacity_combines_distance_and_scope_mode(self):
-        cfg = Config(alpha_unscoped=1.0, alpha_scoped=0.5, max_distance=800.0)
+        cfg = Config(
+            alpha_unscoped=1.0,
+            alpha_scoped=0.5,
+            alpha_min_distance=0.4,
+            max_distance=800.0,
+        )
         self.assertAlmostEqual(_mode_opacity(cfg, False), 1.0)
         self.assertAlmostEqual(_mode_opacity(cfg, True), 0.5)
         self.assertAlmostEqual(_target_opacity(0.0, cfg, False), 1.0)
-        self.assertAlmostEqual(_target_opacity(400.0, cfg, False), 0.625)
-        self.assertAlmostEqual(_target_opacity(800.0, cfg, False), 0.25)
+        self.assertAlmostEqual(_target_opacity(400.0, cfg, False), 0.70)
+        self.assertAlmostEqual(_target_opacity(800.0, cfg, False), 0.40)
         self.assertAlmostEqual(_target_opacity(0.0, cfg, True), 0.5)
-        self.assertAlmostEqual(_target_opacity(800.0, cfg, True), 0.25)
-        tuned = Config(alpha_unscoped=0.8, alpha_scoped=0.6, max_distance=400.0)
-        self.assertAlmostEqual(_target_opacity(200.0, tuned, False), 0.525)
-        self.assertAlmostEqual(_target_opacity(200.0, tuned, True), 0.425)
+        self.assertAlmostEqual(_target_opacity(800.0, cfg, True), 0.40)
+        tuned = Config(
+            alpha_unscoped=0.8,
+            alpha_scoped=0.6,
+            alpha_min_distance=0.4,
+            max_distance=400.0,
+        )
+        self.assertAlmostEqual(_target_opacity(200.0, tuned, False), 0.60)
+        self.assertAlmostEqual(_target_opacity(200.0, tuned, True), 0.50)
         self.assertAlmostEqual(
             _target_opacity(400.0, replace(cfg, alpha_min_distance=0.8), True), 0.50
         )
+
+    def test_target_scale_is_linear_with_distance(self):
+        cfg = Config(max_distance=640.0, scale_max=1.7, scale_min=0.3)
+        start = _target_scale(0.0, cfg)
+        finish = _target_scale(640.0, cfg)
+        self.assertAlmostEqual(start, cfg.scale_max)
+        self.assertAlmostEqual(finish, cfg.scale_min)
+        self.assertGreater(start, finish)
+        self.assertAlmostEqual(_target_scale(320.0, cfg), (start + finish) / 2.0)
+        self.assertGreater(_target_scale(160.0, cfg), _target_scale(480.0, cfg))
 
     def test_pixel_opacity_switches_between_hip_and_scope(self):
         snapshot = _demo_snapshot()
@@ -959,7 +1621,7 @@ class OverlayRenderTests(unittest.TestCase):
 
     def test_near_markers_are_more_opaque_than_far_markers(self):
         snapshot = _demo_snapshot()
-        cfg = Config(alpha_unscoped=1.0)
+        cfg = Config(alpha_unscoped=1.0, max_distance=800.0)
         near_animal = snapshot.animals[0]
         far_animal = replace(near_animal, distance=790.0)
         near = render_overlay(replace(snapshot, animals=(near_animal,)), cfg, 1000, 500)
@@ -969,18 +1631,77 @@ class OverlayRenderTests(unittest.TestCase):
         self.assertGreater(near_alpha, far_alpha)
         self.assertGreaterEqual(far_alpha, 50)
 
-    def test_marker_is_fixed_size_and_centered_on_projected_anchor(self):
+    def test_marker_scales_around_projected_position(self):
         snapshot = _demo_snapshot()
         animal = snapshot.animals[0]
-        for position in ((0.0, 1.0, 20.0), (0.0, 1.0, 3.0), (0.0, 1.0, 300.0)):
-            with self.subTest(position=position):
-                candidate = replace(animal, position=position)
-                anchor = project(snapshot.matrix, position, 1000, 500, "row")
-                box = _marker_box(candidate, snapshot.matrix, 1000, 500, "row")
+        position = (0.0, 1.0, 20.0)
+        anchor = project(snapshot.matrix, position, 1000, 500, "row")
+        base = _marker_box(animal, snapshot.matrix, 1000, 500, "row", 1.0)
+        self.assertIsNotNone(base)
+        for scale in (0.5, 2.0):
+            with self.subTest(scale=scale):
+                box = _marker_box(animal, snapshot.matrix, 1000, 500, "row", scale)
                 self.assertIsNotNone(box)
                 self.assertAlmostEqual(box.cx, anchor.x, places=5)
                 self.assertAlmostEqual(box.cy, anchor.y, places=5)
-                self.assertEqual((box.width, box.height), (16.0, 16.0))
+                self.assertAlmostEqual(box.width, base.width * scale, places=5)
+                self.assertAlmostEqual(box.height, base.height * scale, places=5)
+
+    def test_bird_and_dead_markers_use_model_position(self):
+        snapshot = _demo_snapshot()
+        animal = snapshot.animals[0]
+        center = project(snapshot.matrix, animal.position, 1000, 500, "row")
+        self.assertIsNotNone(center)
+        for variant in (
+            replace(animal, is_bird=True),
+            replace(animal, alive=False),
+        ):
+            with self.subTest(variant=variant):
+                box = _marker_box(variant, snapshot.matrix, 1000, 500, "row")
+                self.assertIsNotNone(box)
+                self.assertAlmostEqual(box.cx, center.x, places=5)
+                self.assertAlmostEqual(box.cy, center.y, places=5)
+
+    def test_labels_and_markers_shrink_with_distance(self):
+        snapshot = _demo_snapshot()
+        animal = snapshot.animals[0]
+        cfg = Config(
+            max_distance=800.0,
+            scale_max=2.0,
+            scale_min=0.5,
+            alpha_unscoped=1.0,
+            alpha_min_distance=1.0,
+            show_distance=False,
+            show_health=False,
+            label_size=20,
+        )
+        near_animal = replace(animal, distance=20.0, position=(0.0, 1.0, 20.0))
+        far_animal = replace(animal, distance=700.0, position=(0.0, 1.0, 700.0))
+        for show_labels, show_markers in ((True, False), (False, True)):
+            with self.subTest(show_labels=show_labels):
+                config = replace(cfg, show_labels=show_labels, show_markers=show_markers)
+                near = render_overlay(
+                    replace(snapshot, animals=(near_animal,)), config, 1000, 500
+                )
+                far = render_overlay(
+                    replace(snapshot, animals=(far_animal,)), config, 1000, 500
+                )
+                near_box = near.getbbox()
+                far_box = far.getbbox()
+                self.assertIsNotNone(near_box)
+                self.assertIsNotNone(far_box)
+                self.assertGreater(near_box[2] - near_box[0], far_box[2] - far_box[0])
+
+    def test_targets_beyond_render_distance_are_not_rendered(self):
+        snapshot = _demo_snapshot()
+        animal = replace(snapshot.animals[0], distance=401.0)
+        image = render_overlay(
+            replace(snapshot, animals=(animal,)),
+            Config(max_distance=400.0),
+            1000,
+            500,
+        )
+        self.assertEqual(image.getchannel("A").getextrema()[1], 0)
 
     def test_marker_ignores_estimated_body_height(self):
         snapshot = _demo_snapshot()
@@ -993,8 +1714,8 @@ class OverlayRenderTests(unittest.TestCase):
 
     def test_same_species_overlapping_labels_group_with_count_and_best_color(self):
         snapshot = _demo_snapshot()
-        first = snapshot.animals[0]
-        second = replace(first, address=2, position=(0.8, 1.0, 20.0), distance=20.2, grade="银")
+        first = replace(snapshot.animals[0], position=(0.0, 1.0, 200.0), distance=200.0)
+        second = replace(first, address=2, position=(0.8, 1.0, 200.0), distance=200.2, grade="银")
         config = Config(show_names=True, show_distance=False, show_health=False)
         boxes = [
             _marker_box(animal, snapshot.matrix, 1000, 500, "row")
@@ -1017,7 +1738,7 @@ class OverlayRenderTests(unittest.TestCase):
             1000,
             500,
         )
-        self.assertEqual(with_distance[0][1], "白尾鹿*2\n20m")
+        self.assertEqual(with_distance[0][1], "白尾鹿*2\n200m")
         separate_config = replace(config, group_targets=False)
         separate = _label_groups(
             boxes, tops, separate_config, ImageDraw.Draw(image), _font(config.label_size), 1000, 500
@@ -1026,9 +1747,9 @@ class OverlayRenderTests(unittest.TestCase):
 
     def test_target_grouping_uses_screen_distance_threshold(self):
         snapshot = _demo_snapshot()
-        first = snapshot.animals[0]
-        near = replace(first, address=2, position=(1.0, 1.0, 20.0), distance=20.0)
-        far = replace(first, address=3, position=(20.0, 1.0, 20.0), distance=28.3)
+        first = replace(snapshot.animals[0], position=(0.0, 1.0, 200.0), distance=200.0)
+        near = replace(first, address=2, position=(1.0, 1.0, 200.0), distance=200.0)
+        far = replace(first, address=3, position=(80.0, 1.0, 200.0), distance=215.4)
         config = Config()
         close_boxes = [
             _marker_box(animal, snapshot.matrix, 1000, 500, "row")
@@ -1040,6 +1761,172 @@ class OverlayRenderTests(unittest.TestCase):
             for animal in (first, far)
         ]
         self.assertEqual(len(_cluster_targets(far_boxes, config)), 2)
+
+    def test_targets_closer_than_merge_distance_do_not_group(self):
+        snapshot = _demo_snapshot()
+        first = replace(snapshot.animals[0], position=(0.0, 1.0, 40.0), distance=40.0)
+        second = replace(first, address=2, position=(0.8, 1.0, 40.0), distance=40.2)
+        boxes = [
+            _marker_box(animal, snapshot.matrix, 1000, 500, "row")
+            for animal in (first, second)
+        ]
+        self.assertEqual(len(_cluster_targets(boxes, Config())), 2)
+
+    def test_target_grouping_separates_by_world_distance(self):
+        snapshot = _demo_snapshot()
+        first = snapshot.animals[0]
+        near = replace(
+            first,
+            position=(0.0, 1.0, 150.0),
+            distance=150.0,
+        )
+        far = replace(
+            first,
+            address=2,
+            position=(0.0, 1.0, 350.0),
+            distance=350.0,
+        )
+        near_box = _marker_box(near, snapshot.matrix, 1000, 500, "row")
+        far_box = _marker_box(far, snapshot.matrix, 1000, 500, "row")
+        self.assertLess(
+            math.hypot(near_box.cx - far_box.cx, near_box.cy - far_box.cy),
+            48.0,
+        )
+        self.assertEqual(len(_cluster_targets([near_box, far_box], Config())), 2)
+
+    def test_target_group_split_waits_configured_delay(self):
+        snapshot = _demo_snapshot()
+        first = replace(snapshot.animals[0], position=(0.0, 1.0, 200.0), distance=200.0)
+        near = replace(first, address=2, position=(0.8, 1.0, 200.0), distance=200.2)
+        far = replace(near, position=(80.0, 1.0, 200.0), distance=215.4)
+        config = Config()
+        close_boxes = [
+            _marker_box(animal, snapshot.matrix, 1000, 500, "row")
+            for animal in (first, near)
+        ]
+        far_boxes = [
+            _marker_box(animal, snapshot.matrix, 1000, 500, "row")
+            for animal in (first, far)
+        ]
+        state = {}
+        self.assertEqual(len(_cluster_targets(close_boxes, config, state, now=0.0)), 1)
+        self.assertEqual(len(_cluster_targets(far_boxes, config, state, now=0.2)), 1)
+        self.assertEqual(len(_cluster_targets(far_boxes, config, state, now=0.39)), 1)
+        self.assertEqual(len(_cluster_targets(far_boxes, config, state, now=0.41)), 2)
+
+    def test_group_cache_reuses_members_within_refresh_interval(self):
+        snapshot = _demo_snapshot()
+        first = replace(
+            snapshot.animals[0], position=(0.0, 1.0, 200.0), distance=200.0
+        )
+        near = replace(
+            first, address=2, position=(0.8, 1.0, 200.0), distance=200.2
+        )
+        boxes = [
+            replace(
+                _marker_box(animal, snapshot.matrix, 1000, 500, "row"),
+                direction=animal.position,
+            )
+            for animal in (first, near)
+        ]
+        state = {}
+        thresholds = (0.1, 0.2)
+        self.assertEqual(
+            len(
+                _cluster_targets(
+                    boxes,
+                    Config(),
+                    state,
+                    now=0.0,
+                    angular_thresholds=thresholds,
+                )
+            ),
+            1,
+        )
+        with patch(
+            "cotw.overlay._direction_angle",
+            side_effect=AssertionError("分组被重复计算"),
+        ):
+            groups = _cluster_targets(
+                boxes,
+                Config(),
+                state,
+                now=0.05,
+                angular_thresholds=thresholds,
+            )
+        self.assertEqual(len(groups), 1)
+
+    def test_label_distance_order_change_waits_configured_delay(self):
+        snapshot = _demo_snapshot()
+        first = snapshot.animals[0]
+        second = replace(
+            first,
+            address=2,
+            position=(-12.0, 1.0, 20.0),
+            distance=45.0,
+        )
+        config = Config(
+            group_targets=False,
+            show_names=True,
+            show_distance=False,
+            show_health=False,
+        )
+        image = Image.new("RGBA", (1000, 500), (0, 0, 0, 0))
+        draw = ImageDraw.Draw(image)
+
+        def groups_for(first_animal, second_animal, now):
+            boxes = [
+                _marker_box(animal, snapshot.matrix, 1000, 500, "row")
+                for animal in (first_animal, second_animal)
+            ]
+            tops = {box.animal.address: box.top for box in boxes}
+            groups = _label_groups(
+                boxes,
+                tops,
+                config,
+                draw,
+                _font(config.label_size),
+                1000,
+                500,
+                state,
+                now=now,
+            )
+            return [group[5] for group in groups]
+
+        state = {}
+        initial = groups_for(first, second, 0.0)
+        self.assertEqual(initial, [first.address, second.address])
+        swapped_first = replace(first, distance=60.0)
+        swapped_second = replace(second, distance=10.0)
+        pending = groups_for(swapped_first, swapped_second, 0.5)
+        self.assertEqual(pending, initial)
+        applied = groups_for(swapped_first, swapped_second, 1.6)
+        self.assertEqual(applied, [second.address, first.address])
+
+    def test_more_than_two_labels_stack_in_same_direction(self):
+        snapshot = _demo_snapshot()
+        base = snapshot.animals[0]
+        animals = tuple(
+            replace(
+                base,
+                address=index,
+                name="藏狐",
+                species_key=f"species_{index}",
+                position=(0.0, 1.0, 20.0),
+                distance=20.0,
+            )
+            for index in (1, 2, 3)
+        )
+        snapshot = replace(snapshot, animals=animals)
+        config = Config(
+            show_names=True,
+            show_distance=False,
+            show_health=False,
+            show_markers=False,
+        )
+        with patch("cotw.overlay._draw_pill") as draw_pill:
+            render_overlay_with_rects(snapshot, config, 1000, 500, layout_state={})
+        self.assertEqual(draw_pill.call_count, 3)
 
     def test_living_and_dead_same_species_never_group_together(self):
         snapshot = _demo_snapshot()
@@ -1057,6 +1944,54 @@ class OverlayRenderTests(unittest.TestCase):
         )
         self.assertEqual(len(groups), 2)
 
+    def test_different_species_with_same_display_name_never_group(self):
+        snapshot = _demo_snapshot()
+        first = replace(snapshot.animals[0], name="野猪", species_key="wild_hog")
+        second = replace(
+            first,
+            address=2,
+            species_key="wild_boar",
+            position=(0.8, 1.0, 20.0),
+            distance=20.2,
+        )
+        config = Config(show_distance=False, show_health=False)
+        boxes = [
+            _marker_box(animal, snapshot.matrix, 1000, 500, "row")
+            for animal in (first, second)
+        ]
+        tops = {box.animal.address: box.top for box in boxes}
+        image = Image.new("RGBA", (1000, 500), (0, 0, 0, 0))
+        groups = _label_groups(
+            boxes, tops, config, ImageDraw.Draw(image), _font(config.label_size), 1000, 500
+        )
+        self.assertEqual(len(groups), 2)
+
+    def test_dead_group_label_keeps_zero_health(self):
+        snapshot = _demo_snapshot()
+        first = replace(
+            snapshot.animals[0],
+            alive=False,
+            hp=0.0,
+            hp_max=100.0,
+            position=(0.0, 1.0, 200.0),
+            distance=200.0,
+        )
+        second = replace(
+            first, address=2, position=(0.8, 1.0, 200.0), distance=200.2
+        )
+        config = Config(show_distance=False, show_health=True)
+        boxes = [
+            _marker_box(animal, snapshot.matrix, 1000, 500, "row")
+            for animal in (first, second)
+        ]
+        tops = {box.animal.address: box.top for box in boxes}
+        image = Image.new("RGBA", (1000, 500), (0, 0, 0, 0))
+        groups = _label_groups(
+            boxes, tops, config, ImageDraw.Draw(image), _font(config.label_size), 1000, 500
+        )
+        self.assertEqual(len(groups), 1)
+        self.assertEqual(groups[0][1], "白尾鹿*2\n0%")
+
     def test_labels_and_markers_can_be_hidden_independently(self):
         snapshot = _demo_snapshot()
         neither = render_overlay(
@@ -1072,6 +2007,38 @@ class OverlayRenderTests(unittest.TestCase):
         self.assertGreater(markers_only.getchannel("A").getextrema()[1], 0)
         self.assertGreater(labels_only.getchannel("A").getextrema()[1], 0)
 
+    def test_alive_and_corpse_visibility_toggles_are_independent(self):
+        snapshot = _demo_snapshot()
+        alive = snapshot.animals[0]
+        dead = replace(snapshot.animals[1], address=3, alive=False)
+        snapshot = replace(snapshot, animals=(alive, dead))
+        config = Config(
+            show_birds=True,
+            show_names=False,
+            show_class=False,
+            show_distance=False,
+            show_health=False,
+            show_labels=False,
+            show_markers=True,
+            group_targets=False,
+        )
+        both = render_overlay(snapshot, config, 1000, 500)
+        alive_only = render_overlay(
+            snapshot, replace(config, show_corpses=False), 1000, 500
+        )
+        dead_only = render_overlay(
+            snapshot, replace(config, show_alive=False), 1000, 500
+        )
+        neither = render_overlay(
+            snapshot, replace(config, show_alive=False, show_corpses=False), 1000, 500
+        )
+        opaque = lambda image: sum(image.getchannel("A").histogram()[1:])
+        self.assertGreater(opaque(both), opaque(alive_only))
+        self.assertGreater(opaque(both), opaque(dead_only))
+        self.assertGreater(opaque(alive_only), 0)
+        self.assertGreater(opaque(dead_only), 0)
+        self.assertEqual(opaque(neither), 0)
+
     def test_label_drops_grade_word_and_color_toggle_uses_neutral(self):
         animal = _demo_snapshot().animals[0]
         text = _label_text(animal, Config())
@@ -1079,6 +2046,49 @@ class OverlayRenderTests(unittest.TestCase):
         self.assertNotIn("金", text)
         self.assertEqual(_animal_color(animal, Config(show_grade=True)), (255, 209, 92))
         self.assertEqual(_animal_color(animal, Config(show_grade=False)), (154, 164, 178))
+
+    def test_hunt_class_label_uses_circled_digit_before_name(self):
+        animal = replace(_demo_snapshot().animals[0], hunt_class=5)
+        config = Config(
+            show_names=True,
+            show_class=True,
+            show_score_percent=False,
+            show_distance=False,
+            show_health=False,
+            show_markers=False,
+            group_targets=False,
+        )
+        lines = _label_text(animal, config).splitlines()
+        self.assertEqual(lines, ["⑤ 白尾鹿♂"])
+        snapshot = replace(_demo_snapshot(), animals=(animal,))
+        with_class = render_overlay(snapshot, config, 1000, 500)
+        without_class = render_overlay(
+            snapshot, replace(config, show_class=False), 1000, 500
+        )
+        opaque_with = sum(with_class.getchannel("A").histogram()[1:])
+        opaque_without = sum(without_class.getchannel("A").histogram()[1:])
+        self.assertGreater(opaque_with, opaque_without)
+
+    def test_every_hunt_class_uses_its_circled_digit(self):
+        animal = _demo_snapshot().animals[0]
+        config = Config(
+            show_names=True,
+            show_class=True,
+            show_score_percent=False,
+            show_distance=False,
+            show_health=False,
+        )
+        for level, marker in enumerate("①②③④⑤⑥⑦⑧⑨", start=1):
+            text = _label_text(replace(animal, hunt_class=level), config)
+            self.assertTrue(text.startswith(f"{marker} "), text)
+
+    def test_dead_animal_label_shows_zero_health(self):
+        animal = replace(_demo_snapshot().animals[0], alive=False, hp=0.0, hp_max=100.0)
+        text = _label_text(animal, Config(show_health=True))
+        self.assertIn("0%", text)
+
+        unavailable = replace(animal, hp=None, hp_max=None)
+        self.assertIn("0%", _label_text(unavailable, Config(show_health=True)))
 
     def test_transparent_background_without_targets(self):
         snapshot = _demo_snapshot()
@@ -1123,6 +2133,207 @@ class OverlayRenderTests(unittest.TestCase):
             _copy_premultiplied_rects(image, dirty, address, width, height)
             self.assertEqual(bytes(buffer), premultiplied_bgra(image))
             canvas, previous_render, previous_dib = image, dirty, dirty
+
+
+class ScoringPercentageTests(unittest.TestCase):
+    def test_weight_is_gender_split_while_score_uses_species_range(self):
+        table = ScoringTable(
+            [
+                ScoringRange("test", "male", 100.0, 200.0, 50.0, 150.0, False),
+                ScoringRange("test", "female", 50.0, 100.0, 10.0, 50.0, False),
+                ScoringRange("test", "male", 200.0, 300.0, 200.0, 300.0, True),
+            ]
+        )
+        normal = table.percentages("test", "male", 150.0, 110.0)
+        self.assertIsNotNone(normal)
+        self.assertEqual((normal.weight, normal.score), (50, 71))
+        female = table.percentages("test", "female", 75.0, 30.0)
+        self.assertIsNotNone(female)
+        self.assertEqual((female.weight, female.score), (50, 14))
+        great = table.percentages("test", "male", 250.0, 250.0, great_one=True)
+        self.assertIsNotNone(great)
+        self.assertEqual((great.weight, great.score), (50, 50))
+        self.assertIsNone(table.percentages("missing", "male", 150.0, 110.0))
+
+    def test_percentages_clamp_and_handle_missing_species_score_range(self):
+        table = ScoringTable(
+            [
+                ScoringRange("test", "male", 100.0, 200.0, 50.0, 150.0, False),
+                ScoringRange("test", "female", 100.0, 200.0, 0.0, 0.0, False),
+            ]
+        )
+        low = table.percentages("test", "male", 0.0, 0.0)
+        self.assertIsNotNone(low)
+        self.assertEqual((low.weight, low.score), (1, 1))
+        high = table.percentages("test", "male", 999.0, 999.0)
+        self.assertIsNotNone(high)
+        self.assertEqual((high.weight, high.score), (100, 100))
+        female = table.percentages("test", "female", 150.0, 20.0)
+        self.assertIsNotNone(female)
+        self.assertEqual((female.weight, female.score), (50, 1))
+        no_range = ScoringTable(
+            [ScoringRange("test", "female", 100.0, 200.0, 0.0, 0.0, False)]
+        )
+        missing = no_range.percentages("test", "female", 150.0, 20.0)
+        self.assertIsNotNone(missing)
+        self.assertEqual((missing.weight, missing.score), (50, None))
+
+    def test_percentage_label_layout_and_order(self):
+        table = ScoringTable(
+            [ScoringRange("whitetail_deer", "male", 100.0, 200.0, 50.0, 150.0, False)]
+        )
+        animal = replace(
+            _demo_snapshot().animals[0],
+            weight_kg=150.0,
+            trophy_score=110.0,
+            grade="无",
+        )
+        single = Config(
+            show_score_percent=True,
+            show_weight_percent=False,
+            show_distance=False,
+            show_health=False,
+        )
+        multiple = Config(
+            show_score_percent=True,
+            show_weight_percent=True,
+            show_distance=True,
+            show_health=False,
+        )
+        with patch("cotw.overlay.active_scoring_table", return_value=table):
+            self.assertEqual(_label_text(animal, single), "白尾鹿♂ 60%")
+            self.assertEqual(
+                _label_text(animal, multiple).splitlines(),
+                ["白尾鹿♂", "60% 50%", "20m"],
+            )
+
+    def test_grouped_label_does_not_show_percentages(self):
+        snapshot = _demo_snapshot()
+        first = replace(
+            snapshot.animals[0],
+            position=(0.0, 1.0, 200.0),
+            distance=200.0,
+            weight_kg=150.0,
+            trophy_score=110.0,
+        )
+        second = replace(
+            first,
+            address=2,
+            position=(0.8, 1.0, 200.0),
+            distance=200.2,
+            grade="银",
+        )
+        table = ScoringTable(
+            [ScoringRange("whitetail_deer", "male", 100.0, 200.0, 50.0, 150.0, False)]
+        )
+        config = Config(
+            show_score_percent=True,
+            show_weight_percent=True,
+            show_distance=True,
+            show_health=False,
+        )
+        boxes = [
+            _marker_box(animal, snapshot.matrix, 1000, 500, "row")
+            for animal in (first, second)
+        ]
+        image = Image.new("RGBA", (1000, 500), (0, 0, 0, 0))
+        tops = {box.animal.address: box.top for box in boxes}
+        with patch("cotw.overlay.active_scoring_table", return_value=table):
+            groups = _label_groups(
+                boxes,
+                tops,
+                config,
+                ImageDraw.Draw(image),
+                _font(config.label_size),
+                1000,
+                500,
+            )
+        self.assertEqual(len(groups), 1)
+        self.assertEqual(groups[0][1], "白尾鹿*2\n200m")
+        self.assertNotIn("%", groups[0][1])
+
+    def test_group_rare_fur_prefers_higher_rarity_then_table_order(self):
+        rare = FurVariant("test", "male", "rare", "稀有", 2, 50, 1)
+        rarer = FurVariant("test", "male", "rarer", "更稀有", 3, 50, 9)
+        tie = FurVariant("test", "male", "tie", "同稀有度", 2, 50, 2)
+        self.assertIs(_select_group_fur([rare, None, rarer]), rarer)
+        self.assertIs(_select_group_fur([tie, rare]), rare)
+        self.assertIsNone(_select_group_fur([None]))
+
+
+class ExtractionTaskTests(unittest.TestCase):
+    def test_engine_allows_only_one_pending_or_running_extraction(self):
+        engine = Engine(
+            Config(),
+            queue.Queue(),
+            queue.Queue(),
+            queue.Queue(),
+            tasks=queue.Queue(),
+        )
+        self.assertTrue(engine.request_task("fur"))
+        self.assertFalse(engine.request_task("scoring"))
+        self.assertEqual(engine._take_pending_task(), "fur")
+        self.assertIsNone(engine._take_pending_task())
+        self.assertTrue(engine.request_task("scoring"))
+        self.assertEqual(engine._take_pending_task(), "scoring")
+        with engine._task_lock:
+            engine._task_running = True
+        self.assertFalse(engine.request_task("fur"))
+        with engine._task_lock:
+            engine._task_running = False
+        self.assertTrue(engine.request_task("fur"))
+
+
+class DataStatusTests(unittest.TestCase):
+    def test_status_file_tracks_success_and_failure(self):
+        with tempfile.TemporaryDirectory() as directory:
+            path = Path(directory) / "data_status.json"
+            record_data_status(
+                "scoring",
+                ok=True,
+                rows=12,
+                game_version="3413561",
+                archives_version="3412188",
+                path=path,
+            )
+            record_data_status(
+                "fur",
+                ok=False,
+                error="读取失败",
+                game_version="3413561",
+                archives_version="3412188",
+                path=path,
+            )
+            status = load_data_status(path)
+            self.assertTrue(status["scoring"]["ok"])
+            self.assertEqual(status["scoring"]["rows"], 12)
+            self.assertEqual(status["scoring"]["game_version"], "3413561")
+            self.assertFalse(status["fur"]["ok"])
+            self.assertEqual(status["fur"]["error"], "读取失败")
+
+
+class TrophyDataTests(unittest.TestCase):
+    def test_grade_uses_current_scoring_table(self):
+        table = ScoringTable(
+            [
+                ScoringRange(
+                    "test_animal",
+                    "male",
+                    0.0,
+                    100.0,
+                    100.0,
+                    200.0,
+                    False,
+                    "TEST ANIMAL",
+                    "测试动物",
+                    1,
+                )
+            ]
+        )
+        with patch("cotw.trophy.active_scoring_table", return_value=table):
+            self.assertEqual(grade_for("test_animal", "♂", 50.0, 125.0), "银")
+            self.assertEqual(grade_for("test_animal", "♂", 50.0, 120.0), "银")
+            self.assertEqual(grade_for("test_animal", "♂", 50.0, 119.0), "铜")
 
 
 if __name__ == "__main__":

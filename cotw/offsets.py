@@ -31,14 +31,19 @@ class CalibrationResult:
     probe: WorldProbe | None = None
 
 
-def _probe_camera(pm: ProcessMemory, camera_rva: int, viewproj_rva: int) -> str | None:
+def _probe_camera(
+    pm: ProcessMemory,
+    camera_rva: int,
+    viewproj_rva: int,
+    base_offsets: dict | None = None,
+) -> str | None:
     try:
         pos = pm.f32(pm.base + camera_rva, 3)
     except ReadError:
         return None
     if not valid_position(pos):
         return None
-    offsets = dict(DEFAULT_OFFSETS)
+    offsets = dict(base_offsets or DEFAULT_OFFSETS)
     offsets.update(camera_rva=camera_rva, viewproj_rva=viewproj_rva)
     matrix, preferred, _kx, _ky, source, _scoped, _zoom = _compose_view_projection(
         pm, offsets, True, 60.0, 16.0 / 9.0
@@ -132,13 +137,20 @@ def scan_camera(
     return best[0], best[1], best[2]
 
 
-def calibrate(pm: ProcessMemory, allow_scan: bool = False) -> CalibrationResult:
-    probe = probe_world(pm, DEFAULT_OFFSETS["world_rva"])
+def calibrate(
+    pm: ProcessMemory,
+    allow_scan: bool = False,
+    base_offsets: dict | None = None,
+) -> CalibrationResult:
+    base = dict(DEFAULT_OFFSETS)
+    if base_offsets:
+        base.update(base_offsets)
+    probe = probe_world(pm, base["world_rva"], base)
     layout = _probe_camera(
-        pm, DEFAULT_OFFSETS["camera_rva"], DEFAULT_OFFSETS["viewproj_rva"]
+        pm, base["camera_rva"], base["viewproj_rva"], base
     )
     if probe is not None and probe.valid > 0 and layout is not None:
-        offsets = dict(DEFAULT_OFFSETS)
+        offsets = dict(base)
         offsets["matrix_layout"] = layout
         return CalibrationResult(offsets, "known", "已使用内置偏移连接", probe)
 
@@ -177,7 +189,7 @@ def calibrate(pm: ProcessMemory, allow_scan: bool = False) -> CalibrationResult:
         camera_rva = DEFAULT_OFFSETS["camera_rva"]
         viewproj_rva = DEFAULT_OFFSETS["viewproj_rva"]
 
-    offsets = dict(DEFAULT_OFFSETS)
+    offsets = dict(base)
     offsets.update(
         world_rva=world_rva,
         camera_rva=camera_rva,

@@ -20,10 +20,20 @@ DEFAULT_ASPECT = 16.0 / 9.0
 SCOPE_KY_THRESHOLD = 1.8
 REALTIME_LIMIT = 20
 WARM_LIMIT = 60
-WARM_REFRESH_FRAMES = 20
+WARM_REFRESH_FRAMES = 60
+COLD_REFRESH_FRAMES = 300
+POSITION_REFRESH_FRAMES = 6
+NEW_ANIMAL_LIMIT = 8
+NEW_ANIMAL_RETRY_SECONDS = 5.0
+ENTITY_BLOCK_MAX_BYTES = 0x200
+REQUIRE_SPECIES = 1
+REQUIRE_SEX = 2
+REQUIRE_VITALS = 4
+REQUIRE_STATS = 8
+REQUIRE_FUR = 16
+VISUAL_VARIATION_SEED_OFFSET = 0x1B0
 
-# Keep the last valid view/projection across mid-frame reads so a single torn
-# frame cannot collapse every marker into the centre of the screen.
+# Keep the last valid view/projection for fallback when the current reads fail.
 _LAST_FRAME: dict[str, object] = {
     "matrix": None,
     "view": None,
@@ -48,6 +58,39 @@ def reset_frame_cache() -> None:
     )
 
 
+@dataclass(frozen=True)
+class ReadRequirements:
+    species: bool = True
+    sex: bool = True
+    vitals: bool = True
+    stats: bool = True
+    fur: bool = False
+
+    @property
+    def mask(self) -> int:
+        mask = 0
+        if self.species:
+            mask |= REQUIRE_SPECIES
+        if self.sex:
+            mask |= REQUIRE_SEX
+        if self.vitals:
+            mask |= REQUIRE_VITALS
+        if self.stats:
+            mask |= REQUIRE_STATS
+        if self.fur:
+            mask |= REQUIRE_FUR
+        return mask
+
+    def with_dependencies(self) -> "ReadRequirements":
+        stats = self.stats or self.fur
+        return replace(
+            self,
+            species=self.species or self.sex or stats,
+            sex=self.sex or stats,
+            stats=stats,
+        )
+
+
 def is_user_ptr(value: int) -> bool:
     return USER_PTR_MIN <= value <= USER_PTR_MAX and value % 2 == 0
 
@@ -69,6 +112,38 @@ def _screen_distance(matrix, pos, layout: str) -> float | None:
     return nx * nx + ny * ny
 
 
+def _read_species_info(
+    pm: ProcessMemory,
+    species_ptr: int,
+    species_cache: dict | None = None,
+    offsets: dict | None = None,
+    allow_path_name: bool = True,
+):
+    offsets = offsets or DEFAULT_OFFSETS
+    if species_cache is not None:
+        cached = species_cache.get(species_ptr)
+        if cached is not None:
+            return cached
+    raw = None
+    path_ptr = pm.try_u64(species_ptr + offsets["species_path"])
+    if path_ptr is not None and is_user_ptr(path_ptr):
+        raw = pm.try_read(path_ptr, 160)
+    hash_raw = pm.try_read(species_ptr + offsets["species_name_hash"], 4)
+    name_hash = (
+        struct.unpack("<I", hash_raw)[0]
+        if hash_raw is not None and len(hash_raw) == 4
+        else None
+    )
+    if raw is None and name_hash is None:
+        return None
+    info = parse_species_info(
+        raw or b"", name_hash, allow_path_name=allow_path_name
+    )
+    if species_cache is not None and info.name:
+        species_cache[species_ptr] = info
+    return info
+
+
 @dataclass(frozen=True)
 class Animal:
     address: int
@@ -84,8 +159,8 @@ class Animal:
     weight_kg: float | None = None
     trophy_score: float | None = None
     grade: str = "无"
-    anchor_position: tuple[float, float, float] | None = None
-    foot_position: tuple[float, float, float] | None = None
+    hunt_class: int | None = None
+    visual_seed: int | None = None
 
     @property
     def health_percent(self) -> float | None:
@@ -126,8 +201,13 @@ class WorldProbe:
     sample: list[str] = field(default_factory=list)
 
 
-def _read_vector(pm: ProcessMemory, manager: int) -> tuple[int, int, tuple[int, ...]]:
-    raw = pm.read(manager + DEFAULT_OFFSETS["manager_begin"], 16)
+def _read_vector(
+    pm: ProcessMemory,
+    manager: int,
+    offsets: dict | None = None,
+) -> tuple[int, int, tuple[int, ...]]:
+    offsets = offsets or DEFAULT_OFFSETS
+    raw = pm.read(manager + offsets["manager_begin"], 16)
     begin, end = struct.unpack("<QQ", raw)
     if begin == 0 and end == 0:
         return begin, end, ()
@@ -145,39 +225,36 @@ def _read_vector(pm: ProcessMemory, manager: int) -> tuple[int, int, tuple[int, 
     return begin, end, pointers
 
 
-def _frame_stamp(
-    pm: ProcessMemory, offsets: dict, *, auto_fov: bool
-) -> tuple[bytes | None, bytes | None, bytes | None, bytes] | None:
-    """记录用于拒绝跨帧混合数据的投影相关缓冲区。"""
-    camera_rva = offsets.get("camera_rva")
-    if not camera_rva:
+def _read_anchor_position(
+    pm: ProcessMemory,
+    pointer: int,
+    offsets: dict,
+) -> tuple[float, float, float] | None:
+    owner = pm.try_u64(pointer + offsets["entity_anchor_link"])
+    if owner is None or not is_user_ptr(owner):
         return None
-    camera = pm.try_read(pm.base + camera_rva, 12)
-    if camera is None or len(camera) != 12:
+    raw = pm.try_read(owner + offsets["entity_anchor_rva"], 12)
+    if raw is None or len(raw) != 12:
         return None
-    view_rva = offsets.get("view_rva")
-    view = pm.try_read(pm.base + view_rva, 64) if view_rva else None
-    viewproj = None
-    viewproj_rva = offsets.get("viewproj_rva")
-    if auto_fov and viewproj_rva:
-        viewproj = pm.try_read(pm.base + viewproj_rva, 64)
-    projection = None
-    proj_rva = offsets.get("proj_rva")
-    if auto_fov and proj_rva:
-        projection = pm.try_read(pm.base + proj_rva, 64)
-    return viewproj, view, projection, camera
+    pos = struct.unpack("<3f", raw)
+    return pos if valid_position(pos) else None
 
 
-def probe_world(pm: ProcessMemory, world_rva: int) -> WorldProbe | None:
+def probe_world(
+    pm: ProcessMemory,
+    world_rva: int,
+    offsets: dict | None = None,
+) -> WorldProbe | None:
     """Validate one candidate world RVA without scanning memory."""
+    offsets = offsets or DEFAULT_OFFSETS
     try:
         world = pm.try_u64(pm.base + world_rva)
         if world is None or not is_user_ptr(world):
             return None
-        manager = pm.try_u64(world + DEFAULT_OFFSETS["world_manager"])
+        manager = pm.try_u64(world + offsets["world_manager"])
         if manager is None or not is_user_ptr(manager):
             return None
-        _begin, _end, pointers = _read_vector(pm, manager)
+        _begin, _end, pointers = _read_vector(pm, manager, offsets)
     except (ReadError, struct.error):
         return None
 
@@ -188,23 +265,17 @@ def probe_world(pm: ProcessMemory, world_rva: int) -> WorldProbe | None:
     sample: list[str] = []
     for pointer in pointers[:16]:
         try:
-            pos = pm.f32(pointer + DEFAULT_OFFSETS["entity_position"], 3)
-            if not valid_position(pos):
+            pos = _read_anchor_position(pm, pointer, offsets)
+            if pos is None:
                 continue
-            species = pm.try_u64(pointer + DEFAULT_OFFSETS["entity_species"])
+            species = pm.try_u64(pointer + offsets["entity_species"])
             if species is None or not is_user_ptr(species):
                 continue
-            path_ptr = pm.try_u64(species + DEFAULT_OFFSETS["species_path"])
-            if path_ptr is None or not is_user_ptr(path_ptr):
-                continue
-            raw = pm.try_read(path_ptr, 120)
-            if raw is None:
-                continue
-            info = parse_species_info(raw)
-            if not info.name or info.name in {"未知物种", "Unknown"}:
+            info = _read_species_info(pm, species, offsets=offsets)
+            if info is None:
                 continue
             valid += 1
-            if len(sample) < 5:
+            if len(sample) < 5 and info.name and not info.name.startswith("未知物种"):
                 sample.append(info.name)
         except (ReadError, struct.error):
             continue
@@ -214,154 +285,180 @@ def probe_world(pm: ProcessMemory, world_rva: int) -> WorldProbe | None:
     return WorldProbe(world, manager, len(pointers), valid, sample)
 
 
+def _entity_field_ranges(
+    requirements: ReadRequirements, offsets: dict
+) -> list[tuple[int, int]]:
+    required = [(int(offsets["entity_anchor_link"]), 8)]
+    forbidden: list[tuple[int, int]] = []
+    fields = (
+        (requirements.species, offsets["entity_species"], 8),
+        (requirements.sex, offsets["entity_flags"], 4),
+        (requirements.vitals, offsets["entity_lifecycle"], 1),
+        (requirements.vitals, offsets["entity_hp_max"], 8),
+        (requirements.stats, offsets["entity_weight"], 8),
+        (requirements.fur, VISUAL_VARIATION_SEED_OFFSET, 4),
+    )
+    for enabled, address, size in fields:
+        if enabled:
+            required.append((int(address), size))
+        else:
+            forbidden.append((int(address), int(address) + size))
+    required.sort()
+    batches: list[tuple[int, int]] = []
+    current_start = None
+    current_end = None
+    for start, size in required:
+        end = start + size
+        if current_start is None:
+            current_start, current_end = start, end
+            continue
+        candidate_end = max(current_end, end)
+        blocked = any(
+            forbidden_start < candidate_end and forbidden_end > current_start
+            for forbidden_start, forbidden_end in forbidden
+        )
+        if (
+            not blocked
+            and candidate_end - current_start <= ENTITY_BLOCK_MAX_BYTES
+        ):
+            current_end = candidate_end
+        else:
+            batches.append((current_start, current_end))
+            current_start, current_end = start, end
+    if current_start is not None:
+        batches.append((current_start, current_end))
+    return batches
+
+
 def _parse_animal(
     pm: ProcessMemory,
     pointer: int,
     camera: tuple[float, float, float],
     species_cache: dict | None = None,
+    offsets: dict | None = None,
+    requirements: ReadRequirements | None = None,
+    entity_batches: list[tuple[int, int]] | None = None,
 ) -> Animal | None:
+    requirements = (requirements or ReadRequirements()).with_dependencies()
+    offsets = offsets or DEFAULT_OFFSETS
     try:
-        pos = pm.f32(pointer + DEFAULT_OFFSETS["entity_position"], 3)
-        if not valid_position(pos):
-            return None
-        species = pm.read(pointer + DEFAULT_OFFSETS["entity_species"], 8)
-        species_ptr = struct.unpack("<Q", species)[0]
-        if not is_user_ptr(species_ptr):
-            return None
-        info = species_cache.get(species_ptr) if species_cache is not None else None
-        if info is None:
-            path_ptr = pm.try_u64(species_ptr + DEFAULT_OFFSETS["species_path"])
-            if path_ptr is None or not is_user_ptr(path_ptr):
+        if entity_batches is None:
+            entity_batches = _entity_field_ranges(requirements, offsets)
+        blocks: list[tuple[int, bytes]] = []
+        for start, end in entity_batches:
+            raw = pm.try_read(pointer + start, end - start)
+            if raw is None or len(raw) != end - start:
                 return None
-            raw = pm.try_read(path_ptr, 160)
-            if raw is None:
-                return None
-            info = parse_species_info(raw)
-            if species_cache is not None and info.name:
-                species_cache[species_ptr] = info
-        if not info.name:
+            blocks.append((start, raw))
+
+        def field_bytes(address: int, size: int) -> bytes | None:
+            for start, raw in blocks:
+                offset = address - start
+                if 0 <= offset and offset + size <= len(raw):
+                    return raw[offset : offset + size]
             return None
 
-        sex = info.sex
-        flags_raw = pm.try_read(pointer + DEFAULT_OFFSETS["entity_flags"], 4)
-        if flags_raw is not None and len(flags_raw) == 4:
+        anchor_raw = field_bytes(offsets["entity_anchor_link"], 8)
+        if anchor_raw is None:
+            return None
+        owner = struct.unpack("<Q", anchor_raw)[0]
+        if not is_user_ptr(owner):
+            return None
+        pos_raw = pm.try_read(owner + offsets["entity_anchor_rva"], 12)
+        if pos_raw is None or len(pos_raw) != 12:
+            return None
+        pos = struct.unpack("<3f", pos_raw)
+        if not valid_position(pos):
+            return None
+
+        info = None
+        if requirements.species:
+            species = field_bytes(offsets["entity_species"], 8)
+            if species is None:
+                return None
+            species_ptr = struct.unpack("<Q", species)[0]
+            if not is_user_ptr(species_ptr):
+                return None
+            info = _read_species_info(
+                pm, species_ptr, species_cache, offsets, allow_path_name=False
+            )
+            if info is None or not info.name:
+                return None
+
+        sex = info.sex if info is not None else None
+        if requirements.sex:
+            flags_raw = field_bytes(offsets["entity_flags"], 4)
+            if flags_raw is None:
+                return None
             flags = struct.unpack("<I", flags_raw)[0]
             if flags & 3 == 2:
                 sex = "♀"
             elif sex is None and (flags & 3) in (0, 1):
                 sex = "♂"
 
-        hp_max, hp = struct.unpack(
-            "<2f",
-            pm.read(pointer + DEFAULT_OFFSETS["entity_hp_max"], 8),
-        )
-        if not (math.isfinite(hp) and math.isfinite(hp_max)) or hp_max <= 0.0:
-            hp = hp_max = None
-        elif hp < 0.0 or hp > hp_max * 1.5:
-            hp = hp_max = None
+        hp_max = hp = None
+        alive = True
+        if requirements.vitals:
+            hp_raw = field_bytes(offsets["entity_hp_max"], 8)
+            lifetime_raw = field_bytes(offsets["entity_lifecycle"], 1)
+            if hp_raw is None or lifetime_raw is None:
+                return None
+            hp_max, hp = struct.unpack(
+                "<2f",
+                hp_raw,
+            )
+            if not (math.isfinite(hp) and math.isfinite(hp_max)) or hp_max <= 0.0:
+                hp = hp_max = None
+            elif hp < 0.0 or hp > hp_max * 1.5:
+                hp = hp_max = None
+            lifetime = lifetime_raw[0]
+            dead_state = 7 <= lifetime <= 9
+            alive = not dead_state and (hp is None or hp > 0.0)
 
         weight_kg = trophy_score = None
-        stats_raw = pm.try_read(pointer + DEFAULT_OFFSETS["entity_weight"], 8)
-        if stats_raw is not None and len(stats_raw) == 8:
-            weight, score = struct.unpack("<2f", stats_raw)
+        if requirements.stats:
+            stats_raw = field_bytes(offsets["entity_weight"], 8)
+            if stats_raw is None:
+                return None
+            weight, score = struct.unpack(
+                "<2f", stats_raw
+            )
             if math.isfinite(weight) and 0.0 <= weight < 10_000.0:
                 weight_kg = weight
             if math.isfinite(score) and 0.0 <= score < 100_000.0:
                 trophy_score = score
 
-        lifetime = pm.read(pointer + DEFAULT_OFFSETS["entity_lifecycle"], 1)[0]
-        dead_state = 7 <= lifetime <= 9
-        alive = not dead_state and (hp is None or hp > 0.0)
+        visual_seed = None
+        if requirements.fur:
+            seed_raw = field_bytes(VISUAL_VARIATION_SEED_OFFSET, 4)
+            if seed_raw is None:
+                return None
+            visual_seed = struct.unpack("<I", seed_raw)[0]
 
         distance = math.dist(camera, pos)
-        anchor = None
-        foot = None
-        owner = pm.try_u64(pointer + DEFAULT_OFFSETS["entity_anchor_link"])
-        raw_anchor = (
-            pm.try_read(owner + DEFAULT_OFFSETS["entity_anchor_rva"], 12)
-            if owner is not None and is_user_ptr(owner)
-            else None
+        grade = (
+            grade_for(info.key, sex, weight_kg, trophy_score)
+            if requirements.stats and info is not None
+            else "无"
         )
-        if raw_anchor is not None and len(raw_anchor) == 12:
-            candidate = struct.unpack("<3f", raw_anchor)
-            vertical_ok = (
-                not alive
-                or info.is_bird
-                or abs(candidate[1] - pos[1]) < 20.0
-            )
-            if (
-                all(math.isfinite(v) for v in candidate)
-                and abs(candidate[0] - pos[0]) < 3.0
-                and abs(candidate[2] - pos[2]) < 3.0
-                and valid_position(candidate)
-                and vertical_ok
-            ):
-                anchor = candidate
-        if alive:
-            foot_owner = pm.try_u64(pointer + DEFAULT_OFFSETS["entity_foot_link"])
-            raw_foot = (
-                pm.try_read(foot_owner + DEFAULT_OFFSETS["entity_foot_rva"], 12)
-                if foot_owner is not None and is_user_ptr(foot_owner)
-                else None
-            )
-            if raw_foot is not None and len(raw_foot) == 12:
-                candidate = struct.unpack("<3f", raw_foot)
-                if (
-                    all(math.isfinite(v) for v in candidate)
-                    and abs(candidate[0] - pos[0]) < 3.0
-                    and abs(candidate[2] - pos[2]) < 3.0
-                    and valid_position(candidate)
-                    and (info.is_bird or abs(candidate[1] - pos[1]) < 20.0)
-                ):
-                    foot = candidate
         return Animal(
             address=pointer,
-            name=info.name,
+            name=info.name if info is not None else "",
             sex=sex,
-            is_bird=info.is_bird,
+            is_bird=info.is_bird if info is not None else False,
             position=pos,
             distance=distance,
             hp=hp,
             hp_max=hp_max,
             alive=alive,
-            species_key=info.key,
+            species_key=info.key if info is not None else "",
             weight_kg=weight_kg,
             trophy_score=trophy_score,
-            grade=grade_for(info.key, sex, weight_kg, trophy_score),
-            anchor_position=anchor,
-            foot_position=foot,
+            grade=grade,
+            hunt_class=info.hunt_class if info is not None else None,
+            visual_seed=visual_seed,
         )
     except (ReadError, struct.error, ValueError):
-        return None
-
-
-def _probe_entity(pm: ProcessMemory, pointer: int, species_cache: dict):
-    try:
-        species_ptr = pm.try_u64(pointer + DEFAULT_OFFSETS["entity_species"])
-        if species_ptr is None or not is_user_ptr(species_ptr):
-            return None
-        info = species_cache.get(species_ptr)
-        if info is None:
-            path_ptr = pm.try_u64(species_ptr + DEFAULT_OFFSETS["species_path"])
-            if path_ptr is None or not is_user_ptr(path_ptr):
-                return None
-            raw = pm.try_read(path_ptr, 160)
-            if raw is None:
-                return None
-            info = parse_species_info(raw)
-            if not info.name:
-                return None
-            species_cache[species_ptr] = info
-        hp_max, hp = struct.unpack("<2f", pm.read(pointer + DEFAULT_OFFSETS["entity_hp_max"], 8))
-        if not (math.isfinite(hp) and math.isfinite(hp_max)) or hp_max <= 0.0:
-            hp = hp_max = None
-        elif hp < 0.0 or hp > hp_max * 1.5:
-            hp = hp_max = None
-        lifetime_raw = pm.try_read(pointer + DEFAULT_OFFSETS["entity_lifecycle"], 1)
-        dead_state = bool(lifetime_raw and 7 <= lifetime_raw[0] <= 9)
-        alive = not dead_state and (hp is None or hp > 0.0)
-        return info.is_bird, alive
-    except (ReadError, struct.error):
         return None
 
 
@@ -486,6 +583,60 @@ def _manual_scales(fov_degrees: float, aspect: float) -> tuple[float, float]:
     return ky / aspect, ky
 
 
+class _FrameReadCache:
+    """Read each projection global at most once during one snapshot."""
+
+    def __init__(self, pm: ProcessMemory) -> None:
+        self._pm = pm
+        self.base = pm.base
+        self._cache: dict[tuple[int, int], bytes | None] = {}
+
+    def store(self, address: int, size: int, data: bytes) -> None:
+        self._cache[(address, size)] = data
+
+    def try_read(self, address: int, size: int):
+        key = (address, size)
+        if key not in self._cache:
+            self._cache[key] = self._pm.try_read(address, size)
+        return self._cache[key]
+
+    def read(self, address: int, size: int) -> bytes:
+        data = self.try_read(address, size)
+        if data is None:
+            raise ReadError(f"读取失败：{address:#x} + {size:#x}")
+        return data
+
+    def f32(self, address: int, count: int = 1) -> tuple[float, ...]:
+        return struct.unpack(f"<{count}f", self.read(address, count * 4))
+
+
+def _preload_projection_globals(
+    pm: ProcessMemory, offsets: dict, frame_pm: _FrameReadCache
+) -> None:
+    specs = []
+    for key, size in (
+        ("camera_rva", 12),
+        ("view_rva", 64),
+        ("proj_rva", 64),
+        ("viewproj_rva", 64),
+    ):
+        rva = offsets.get(key)
+        if rva:
+            specs.append((int(rva), size))
+    if len(specs) < 2:
+        return
+    start = min(rva for rva, _size in specs)
+    end = max(rva + size for rva, size in specs)
+    if end - start > 0x1000:
+        return
+    raw = pm.try_read(pm.base + start, end - start)
+    if raw is None or len(raw) != end - start:
+        return
+    for rva, size in specs:
+        offset = rva - start
+        frame_pm.store(pm.base + rva, size, raw[offset : offset + size])
+
+
 def _compose_view_projection(
     pm: ProcessMemory,
     offsets: dict,
@@ -535,51 +686,6 @@ def _compose_view_projection(
     return matrix, "row", kx, ky, source, scoped, zoom_ratio
 
 
-def _capture_projection(
-    pm: ProcessMemory,
-    offsets: dict,
-    auto_fov: bool,
-    manual_fov: float,
-    aspect: float,
-):
-    for _ in range(4):
-        before = _frame_stamp(pm, offsets, auto_fov=auto_fov)
-        if before is None:
-            continue
-        camera_raw = pm.try_read(pm.base + offsets["camera_rva"], 12)
-        if camera_raw is None or camera_raw != before[3]:
-            continue
-        composed = _compose_view_projection(pm, offsets, auto_fov, manual_fov, aspect)
-        after = _frame_stamp(pm, offsets, auto_fov=auto_fov)
-        if before == after and camera_raw == after[3]:
-            return (struct.unpack("<3f", camera_raw),) + composed
-    return None
-
-
-def _view_projection(
-    pm: ProcessMemory,
-    offsets: dict,
-    auto_fov: bool = True,
-    manual_fov: float = 60.0,
-    aspect: float = DEFAULT_ASPECT,
-) -> tuple[tuple[float, ...] | None, str]:
-    matrix, layout, _kx, _ky, _source, _scoped, _zoom = _compose_view_projection(
-        pm, offsets, auto_fov, manual_fov, aspect
-    )
-    return matrix, layout
-
-
-def _read_projection(
-    pm: ProcessMemory,
-    offsets: dict,
-    manual_fov: float = 60.0,
-    aspect: float = DEFAULT_ASPECT,
-) -> list[list[float]]:
-    live = _read_projection_scales(pm, offsets)
-    kx, ky = live if live is not None else _manual_scales(manual_fov, aspect)
-    return _projection_from_scales(kx, ky)
-
-
 def _camera_view(pm: ProcessMemory, offsets: dict) -> list[list[float]] | None:
     basis = _camera_basis(pm, offsets)
     if basis is None:
@@ -624,45 +730,21 @@ def _camera_basis(
     return rotation, translation
 
 
-def _find_camera_transform(
-    pm: ProcessMemory, offsets: dict
-) -> tuple[list[list[float]], tuple[float, float, float]] | None:
-    block_rva = offsets.get("camera_block_rva")
-    block_size = int(offsets.get("camera_block_size", 0x400))
-    if not block_rva:
-        return None
-    try:
-        eye = pm.f32(pm.base + offsets["camera_rva"], 3)
-    except ReadError:
-        return None
-    raw = pm.try_read(pm.base + block_rva, block_size)
-    if raw is None:
-        return None
-    data = struct.unpack(f"<{len(raw) // 4}f", raw)
-    for off in range(0, len(data) - 16):
-        tx, ty, tz = data[off + 12], data[off + 13], data[off + 14]
-        if abs(tx - eye[0]) > 0.5 or abs(ty - eye[1]) > 0.5 or abs(tz - eye[2]) > 0.5:
-            continue
-        rows = [list(data[off + r * 4: off + r * 4 + 3]) for r in range(3)]
-        norms = [math.sqrt(sum(v * v for v in row)) for row in rows]
-        if any(abs(n - 1.0) > 0.02 for n in norms):
-            continue
-        dots = [
-            abs(sum(rows[0][k] * rows[1][k] for k in range(3))),
-            abs(sum(rows[0][k] * rows[2][k] for k in range(3))),
-            abs(sum(rows[1][k] * rows[2][k] for k in range(3))),
-        ]
-        if max(dots) > 0.02:
-            continue
-        return rows, (tx, ty, tz)
-    return None
-
-
-def _perspective(fov_degrees: float, horizontal: bool = False, aspect: float = DEFAULT_ASPECT) -> list[list[float]]:
-    vertical = float(fov_degrees)
-    if horizontal:
-        vertical = math.degrees(2.0 * math.atan(math.tan(math.radians(vertical) * 0.5) / aspect))
-    return _projection_from_scales(*_manual_scales(vertical, aspect))
+def _prune_new_failures(
+    failed: dict[int, float],
+    pointer_set: set[int],
+    known: dict[int, Animal],
+    now: float,
+) -> None:
+    stale = [
+        pointer
+        for pointer, failed_at in failed.items()
+        if pointer not in pointer_set
+        or pointer in known
+        or now - float(failed_at) >= NEW_ANIMAL_RETRY_SECONDS
+    ]
+    for pointer in stale:
+        failed.pop(pointer, None)
 
 
 def read_snapshot(
@@ -680,7 +762,15 @@ def read_snapshot(
     bird_realtime_limit: int = REALTIME_LIMIT,
     bird_warm_limit: int = WARM_LIMIT,
     cache: dict | None = None,
+    requirements: ReadRequirements | None = None,
 ) -> Snapshot | None:
+    requirements = (requirements or ReadRequirements()).with_dependencies()
+    requirements = replace(
+        requirements,
+        species=requirements.species or (not show_birds),
+        vitals=requirements.vitals or only_alive,
+    )
+    entity_batches = _entity_field_ranges(requirements, offsets)
     try:
         world = pm.u64(pm.base + offsets["world_rva"])
         if not is_user_ptr(world):
@@ -688,15 +778,14 @@ def read_snapshot(
         manager = pm.u64(world + offsets["world_manager"])
         if not is_user_ptr(manager):
             return None
-        _begin, _end, pointers = _read_vector(pm, manager)
+        _begin, _end, pointers = _read_vector(pm, manager, offsets)
     except (ReadError, struct.error):
         return None
 
-    stamp = _frame_stamp(pm, offsets, auto_fov=auto_fov)
-    if stamp is None:
-        return None
-    camera_raw = pm.try_read(pm.base + offsets["camera_rva"], 12)
-    if camera_raw is None or camera_raw != stamp[3]:
+    frame_pm = _FrameReadCache(pm)
+    _preload_projection_globals(pm, offsets, frame_pm)
+    camera_raw = frame_pm.try_read(pm.base + offsets["camera_rva"], 12)
+    if camera_raw is None or len(camera_raw) != 12:
         return None
     camera = struct.unpack("<3f", camera_raw)
     if not valid_position(camera):
@@ -705,7 +794,7 @@ def read_snapshot(
     if not math.isfinite(aspect) or aspect <= 0.0:
         aspect = DEFAULT_ASPECT
     matrix, layout, kx, ky, source, scoped, zoom_ratio = _compose_view_projection(
-        pm,
+        frame_pm,
         offsets,
         auto_fov,
         manual_fov,
@@ -721,7 +810,14 @@ def read_snapshot(
     animals: list[Animal] = []
     if cache is None:
         for pointer in pointers:
-            animal = _parse_animal(pm, pointer, camera)
+            animal = _parse_animal(
+                pm,
+                pointer,
+                camera,
+                offsets=offsets,
+                requirements=requirements,
+                entity_batches=entity_batches,
+            )
             if animal is None:
                 continue
             if animal.distance > max_distance or animal.distance < 0.0:
@@ -739,37 +835,39 @@ def read_snapshot(
         cache["frame"] = frame_index
         species_cache = cache.setdefault("species", {})
         known: dict[int, Animal] = cache.setdefault("animals", {})
-        type_cache: dict[int, tuple[bool, bool]] = cache.setdefault("types", {})
+        masks: dict[int, int] = cache.setdefault("masks", {})
+        need_mask = requirements.mask
+        if cache.get("requirements") != requirements:
+            for pointer in list(masks):
+                masks[pointer] &= need_mask
+            cache["requirements"] = requirements
+        cached_known = {
+            pointer: known[pointer] for pointer in pointers if pointer in known
+        }
         scans = []
         for pointer in pointers:
-            try:
-                pos = pm.f32(pointer + DEFAULT_OFFSETS["entity_position"], 3)
-            except ReadError:
+            cached = cached_known.get(pointer)
+            if cached is None:
                 continue
-            if not valid_position(pos):
+            cached_mask = masks.get(pointer, 0)
+            if not show_birds and (cached_mask & REQUIRE_SPECIES) and cached.is_bird:
                 continue
-            cached = known.get(pointer)
-            if cached is not None:
-                is_bird, alive = cached.is_bird, cached.alive
-            else:
-                flags = type_cache.get(pointer)
-                if flags is None:
-                    flags = _probe_entity(pm, pointer, species_cache)
-                    if flags is None:
-                        continue
-                    type_cache[pointer] = flags
-                is_bird, alive = flags
-            if not show_birds and is_bird:
+            if only_alive and (cached_mask & REQUIRE_VITALS) and not cached.alive:
                 continue
-            if only_alive and not alive:
-                continue
-            aim = cached.anchor_position if cached and cached.anchor_position else pos
-            scans.append((pointer, pos, math.dist(camera, pos), _screen_distance(matrix, aim, layout), cached, is_bird))
+            pos = cached.position
+            scans.append(
+                (
+                    pointer,
+                    pos,
+                    math.dist(camera, pos),
+                    _screen_distance(matrix, pos, layout),
+                    cached,
+                    cached.is_bird,
+                    cached_mask,
+                )
+            )
         previous_hot = set(cache.get("hot", ()))
         previous_warm = set(cache.get("warm", ()))
-        previous_visible = set(cache.get("visible", ()))
-        current_visible = {item[0] for item in scans if item[3] is not None}
-        newly_visible = current_visible - previous_visible
         selected: list[tuple] = []
         warm_entries: list[tuple] = []
         hot_ids: set[int] = set()
@@ -826,63 +924,86 @@ def read_snapshot(
             warm_ids.update(selected_warm)
         scheduled: set[int] = set()
         if warm_entries:
-            budget = max(1, math.ceil(len(warm_entries) / WARM_REFRESH_FRAMES))
-            cursor = int(cache.get("warm_cursor", 0)) % len(warm_entries)
-            for offset in range(min(budget, len(warm_entries))):
-                scheduled.add(warm_entries[(cursor + offset) % len(warm_entries)][0])
-            cache["warm_cursor"] = (cursor + budget) % len(warm_entries)
+            credit = (
+                float(cache.get("warm_credit", 0.0))
+                + len(warm_entries) / WARM_REFRESH_FRAMES
+            )
+            budget = min(int(credit), len(warm_entries))
+            if budget:
+                cursor = int(cache.get("warm_cursor", 0)) % len(warm_entries)
+                for offset in range(budget):
+                    scheduled.add(
+                        warm_entries[(cursor + offset) % len(warm_entries)][0]
+                    )
+                cache["warm_cursor"] = (cursor + budget) % len(warm_entries)
+            cache["warm_credit"] = credit - budget
         else:
             cache["warm_cursor"] = 0
+            cache["warm_credit"] = 0.0
+        position_entries = [
+            item
+            for item in warm_entries
+            if item[3] is not None
+            and 0.0 <= item[2] <= max_distance
+            and item[0] not in scheduled
+            and (item[6] & need_mask) == need_mask
+        ]
+        position_scheduled: set[int] = set()
+        if position_entries:
+            position_credit = (
+                float(cache.get("position_credit", 0.0))
+                + len(position_entries) / POSITION_REFRESH_FRAMES
+            )
+            position_budget = min(int(position_credit), len(position_entries))
+            if position_budget:
+                cursor = int(cache.get("position_cursor", 0)) % len(position_entries)
+                for offset in range(position_budget):
+                    position_scheduled.add(
+                        position_entries[(cursor + offset) % len(position_entries)][0]
+                    )
+                cache["position_cursor"] = (
+                    cursor + position_budget
+                ) % len(position_entries)
+            cache["position_credit"] = position_credit - position_budget
+        else:
+            cache["position_cursor"] = 0
+            cache["position_credit"] = 0.0
+        selected_ids = hot_ids | warm_ids
         cache["hot"] = hot_ids
         cache["warm"] = warm_ids
-        cache["visible"] = current_visible
-        fresh_cache: dict[int, Animal] = {}
-        now = time.monotonic()
-        anchor_cache: dict[int, tuple] = cache.setdefault("anchors", {})
-        foot_cache: dict[int, tuple] = cache.setdefault("feet", {})
-        for pointer, pos, distance, _center, cached, _is_bird in selected:
+        next_known: dict[int, Animal] = dict(cached_known)
+        for pointer, pos, distance, _center, cached, _is_bird, cached_mask in selected:
             is_hot = pointer in hot_ids
             refresh_warm = pointer in scheduled
-            if is_hot or cached is None or refresh_warm or pointer in newly_visible:
-                animal = _parse_animal(pm, pointer, camera, species_cache)
+            missing = (cached_mask & need_mask) != need_mask
+            if is_hot or refresh_warm or missing:
+                animal = _parse_animal(
+                    pm,
+                    pointer,
+                    camera,
+                    species_cache,
+                    offsets,
+                    requirements=requirements,
+                    entity_batches=entity_batches,
+                )
                 if animal is None:
                     continue
-                type_cache[pointer] = (animal.is_bird, animal.alive)
-                if animal.alive:
-                    anchor_entry = anchor_cache.get(pointer)
-                    if animal.anchor_position is not None:
-                        anchor_cache[pointer] = (now, animal.position, animal.anchor_position)
-                    elif (
-                        anchor_entry is not None
-                        and now - anchor_entry[0] <= 0.2
-                        and math.dist(anchor_entry[1], animal.position) <= 0.5
-                    ):
-                        animal = replace(animal, anchor_position=anchor_entry[2])
-                    else:
-                        anchor_cache.pop(pointer, None)
-                    foot_entry = foot_cache.get(pointer)
-                    if animal.foot_position is not None:
-                        foot_cache[pointer] = (now, animal.position, animal.foot_position)
-                    elif (
-                        foot_entry is not None
-                        and now - foot_entry[0] <= 0.2
-                        and math.dist(foot_entry[1], animal.position) <= 0.5
-                    ):
-                        animal = replace(animal, foot_position=foot_entry[2])
-                    else:
-                        foot_cache.pop(pointer, None)
-            else:
-                if (
-                    cached.alive
-                    and (cached.anchor_position is not None or cached.foot_position is not None)
-                    and math.dist(cached.position, pos) > 0.5
-                ):
-                    animal = replace(
-                        cached, position=pos, distance=distance, anchor_position=None, foot_position=None
-                    )
+                masks[pointer] = need_mask
+            elif pointer in position_scheduled:
+                pos = _read_anchor_position(pm, pointer, offsets)
+                if pos is None:
+                    animal = replace(cached, distance=distance)
                 else:
-                    animal = replace(cached, position=pos, distance=distance)
-            fresh_cache[pointer] = animal
+                    animal = replace(
+                        cached,
+                        position=pos,
+                        distance=math.dist(camera, pos),
+                    )
+            else:
+                animal = replace(cached, distance=distance)
+            next_known[pointer] = animal
+            if (masks.get(pointer, 0) & need_mask) != need_mask:
+                continue
             if animal.distance > max_distance or animal.distance < 0.0:
                 continue
             if only_alive and not animal.alive:
@@ -890,59 +1011,93 @@ def read_snapshot(
             if not show_birds and animal.is_bird:
                 continue
             animals.append(animal)
-        for pointer, pos, distance, _center, cached, _is_bird in scans:
-            if pointer in fresh_cache or cached is None:
-                continue
-            if (
-                cached.alive
-                and (cached.anchor_position is not None or cached.foot_position is not None)
-                and math.dist(cached.position, pos) > 0.5
-            ):
-                fresh_cache[pointer] = replace(
-                    cached, position=pos, distance=distance, anchor_position=None, foot_position=None
-                )
+        pointer_set = set(pointers)
+        failed_new = cache.setdefault("new_failed", {})
+        now_new = time.monotonic()
+        if failed_new:
+            _prune_new_failures(failed_new, pointer_set, known, now_new)
+        if pointers:
+            unknown = pointer_set.difference(known)
+            candidates = []
+            if unknown:
+                retryable = unknown.difference(failed_new)
+                if retryable:
+                    candidates = [
+                        pointer for pointer in pointers if pointer in retryable
+                    ]
+            if candidates:
+                cursor = int(cache.get("new_cursor", 0)) % len(candidates)
+                count = min(NEW_ANIMAL_LIMIT, len(candidates))
+                for offset in range(count):
+                    pointer = candidates[(cursor + offset) % len(candidates)]
+                    animal = _parse_animal(
+                        pm,
+                        pointer,
+                        camera,
+                        species_cache,
+                        offsets,
+                        requirements=requirements,
+                        entity_batches=entity_batches,
+                    )
+                    if animal is None:
+                        failed_new[pointer] = now_new
+                        continue
+                    failed_new.pop(pointer, None)
+                    masks[pointer] = need_mask
+                    next_known[pointer] = animal
+                    if animal.distance > max_distance or animal.distance < 0.0:
+                        continue
+                    if only_alive and not animal.alive:
+                        continue
+                    if not show_birds and animal.is_bird:
+                        continue
+                    animals.append(animal)
+                cache["new_cursor"] = (cursor + count) % len(candidates)
             else:
-                fresh_cache[pointer] = replace(cached, position=pos, distance=distance)
-        cache["animals"] = fresh_cache
-        selected_ids = {item[0] for item in selected}
-        for pointer in list(anchor_cache):
-            if pointer not in selected_ids:
-                del anchor_cache[pointer]
-        for pointer in list(foot_cache):
-            if pointer not in selected_ids:
-                del foot_cache[pointer]
-
-    try:
-        world_after = pm.u64(pm.base + offsets["world_rva"])
-        _begin_after, _end_after, pointers_after = _read_vector(pm, manager)
-    except (ReadError, struct.error):
-        return None
-    if world_after != world or pointers_after != pointers:
-        return None
-    if cache is None:
-        stamp_after = _frame_stamp(pm, offsets, auto_fov=auto_fov)
-        if stamp_after is None or stamp_after != stamp:
-            return None
-    else:
-        captured = _capture_projection(pm, offsets, auto_fov, manual_fov, aspect)
-        if captured is None:
-            return None
-        camera, matrix, layout, kx, ky, source, scoped, zoom_ratio = captured
-        refreshed = []
-        for animal in animals:
-            animal = replace(animal, distance=math.dist(camera, animal.position))
-            if animal.distance > max_distance or animal.distance < 0.0:
+                cache["new_cursor"] = 0
+        else:
+            cache["new_cursor"] = 0
+        cold_candidates = []
+        for pointer in pointers:
+            if pointer in selected_ids:
                 continue
-            if only_alive and not animal.alive:
+            cached = cached_known.get(pointer)
+            if cached is None:
                 continue
-            if not show_birds and animal.is_bird:
+            cached_mask = masks.get(pointer, 0)
+            if not show_birds and (cached_mask & REQUIRE_SPECIES) and cached.is_bird:
                 continue
-            refreshed.append(animal)
-        animals = refreshed
+            if only_alive and (cached_mask & REQUIRE_VITALS) and not cached.alive:
+                continue
+            cold_candidates.append(pointer)
+        if cold_candidates:
+            budget = max(1, math.ceil(len(cold_candidates) / COLD_REFRESH_FRAMES))
+            cursor = int(cache.get("cold_cursor", 0)) % len(cold_candidates)
+            for offset in range(min(budget, len(cold_candidates))):
+                pointer = cold_candidates[(cursor + offset) % len(cold_candidates)]
+                animal = _parse_animal(
+                    pm,
+                    pointer,
+                    camera,
+                    species_cache,
+                    offsets,
+                    requirements=requirements,
+                    entity_batches=entity_batches,
+                )
+                if animal is not None:
+                    next_known[pointer] = animal
+                    masks[pointer] = need_mask
+            cache["cold_cursor"] = (cursor + budget) % len(cold_candidates)
+        else:
+            cache["cold_cursor"] = 0
+        cache["masks"] = {
+            pointer: mask for pointer, mask in masks.items() if pointer in next_known
+        }
+        cache["animals"] = next_known
 
     animals.sort(key=lambda a: a.distance)
     full_basis = _basis_from_view_projection(matrix) if source == "live" else None
-    basis = full_basis or _camera_basis(pm, offsets)
+    basis = full_basis or _camera_basis(frame_pm, offsets)
     if full_basis is not None:
         forward, right = full_basis
         _LAST_FRAME["forward"] = forward
@@ -996,6 +1151,7 @@ def read_snapshot_with_fallback(
     bird_realtime_limit: int = REALTIME_LIMIT,
     bird_warm_limit: int = WARM_LIMIT,
     cache: dict | None = None,
+    requirements: ReadRequirements | None = None,
 ) -> Snapshot | None:
     for attempt in range(attempts):
         snapshot = read_snapshot(
@@ -1012,6 +1168,7 @@ def read_snapshot_with_fallback(
             bird_realtime_limit=bird_realtime_limit,
             bird_warm_limit=bird_warm_limit,
             cache=cache,
+            requirements=requirements,
         )
         if snapshot is not None:
             return snapshot
