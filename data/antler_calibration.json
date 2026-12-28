@@ -1,0 +1,13 @@
+{
+  "schema": 1,
+  "rules": [
+    {
+      "id": "red_deer_great_one_column_22",
+      "source": "animations/hp_antlers/red_deer/trophy_great_one_feature_data_male.bin",
+      "type": "feature_column_extra",
+      "column": 22,
+      "multiplier": 1.0,
+      "note": "赤鹿珍禽最终评分修正：额外增加一次第22号特征列权重贡献"
+    }
+  ]
+}
