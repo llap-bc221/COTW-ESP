@@ -308,11 +308,8 @@ class StatusWindow:
             self._connection_var.get(),
             self._read_state_var.get(),
             self._count_var.get(),
-            tuple(self._grade_vars[grade].get() for grade in ("无", "铜", "银", "金", "钻")),
-            self._great_one_var.get(),
             self._locked,
             self._visible,
-            self._rainbow_phase,
         )
         if signature == self._last_signature:
             return
@@ -326,26 +323,12 @@ class StatusWindow:
             (self._read_state_var.get(), regular, MUTED),
             (self._count_var.get(), count_font, TEXT),
         ]
-        great_one_present = not self._great_one_var.get().endswith(" 0")
-        for grade in ("无", "铜", "银", "金", "钻"):
-            color = _grade_hex(grade)
-            if grade == "无" and great_one_present:
-                color = RAINBOW_COLORS[
-                    self._rainbow_phase % len(RAINBOW_COLORS)
-                ]
-            left_items.append(
-                (self._grade_vars[grade].get(), regular, color)
-            )
 
         gap = round(10 * scale)
         pad = round(14 * scale)
         height = round(40 * scale)
         lock_size = round(22 * scale)
         widths = [math.ceil(font.getlength(text)) for text, font, _ in left_items]
-        widths[3] = max(
-            widths[3],
-            math.ceil(regular.getlength("奇珍 0")),
-        )
         width = (
             pad * 2
             + sum(widths)
@@ -397,7 +380,7 @@ class StatusWindow:
         self._width = width
         self._height = height
         self._update_layered(image, width, height)
-        self._sync_rainbow_animation(great_one_present and self._visible)
+        self._sync_rainbow_animation(False)
 
     def _sync_rainbow_animation(self, active: bool) -> None:
         if active:
@@ -455,14 +438,26 @@ class StatusWindow:
 
     def _update_layered(self, image: Image.Image, width: int, height: int) -> None:
         screen_width = self._user32.GetSystemMetrics(0)
+        screen_height = self._user32.GetSystemMetrics(1)
+        virtual_left = self._user32.GetSystemMetrics(76)
+        virtual_top = self._user32.GetSystemMetrics(77)
+        virtual_width = self._user32.GetSystemMetrics(78)
+        virtual_height = self._user32.GetSystemMetrics(79)
+        if virtual_width <= 0 or virtual_height <= 0:
+            virtual_left = 0
+            virtual_top = 0
+            virtual_width = screen_width
+            virtual_height = screen_height
         if self._x is None:
             self._x = max(0, screen_width - width - 24)
             self._y = 24
         elif self._right_edge is not None:
-            self._x = max(0, self._right_edge - width)
-        if self._x + width > screen_width - 4:
-            self._x = max(0, screen_width - width - 24)
+            self._x = self._right_edge - width
+        max_x = max(virtual_left, virtual_left + virtual_width - width)
+        max_y = max(virtual_top, virtual_top + virtual_height - height)
+        self._x = min(max(self._x, virtual_left), max_x)
         assert self._y is not None
+        self._y = min(max(self._y, virtual_top), max_y)
         self._right_edge = self._x + width
         red, green, blue, alpha = image.split()
         rgb = Image.merge("RGB", (red, green, blue))

@@ -6,6 +6,7 @@ import ctypes.wintypes as wt
 import colorsys
 import math
 import os
+from types import SimpleNamespace
 import sys
 import threading
 import time
@@ -551,6 +552,38 @@ def _class_marker(level: int | None) -> str:
 
 
 def _label_text(animal, config: Config) -> str:
+    return _label_text_cached(
+        animal,
+        config.show_names,
+        config.show_class,
+        config.show_distance,
+        config.show_health,
+        config.show_numeric_values,
+        config.show_score_percent,
+        config.show_weight_percent,
+    )
+
+
+@lru_cache(maxsize=4096)
+def _label_text_cached(
+    animal,
+    show_names: bool,
+    show_class: bool,
+    show_distance: bool,
+    show_health: bool,
+    show_numeric_values: bool,
+    show_score_percent: bool,
+    show_weight_percent: bool,
+) -> str:
+    config = SimpleNamespace(
+        show_names=show_names,
+        show_class=show_class,
+        show_distance=show_distance,
+        show_health=show_health,
+        show_numeric_values=show_numeric_values,
+        show_score_percent=show_score_percent,
+        show_weight_percent=show_weight_percent,
+    )
     lines: list[str] = []
     checked_percentages, percentage_parts = _percentage_parts(animal, config)
     inline_percentage = (
@@ -1273,7 +1306,25 @@ def _normalized_dirty_rects(
             continue
         seen.add(rect)
         boxes.append(rect)
-    return boxes
+    merged: list[tuple[int, int, int, int]] = []
+    for rect in boxes:
+        for index, other in enumerate(merged):
+            if (
+                rect[0] <= other[2]
+                and other[0] <= rect[2]
+                and rect[1] <= other[3]
+                and other[1] <= rect[3]
+            ):
+                merged[index] = (
+                    min(rect[0], other[0]),
+                    min(rect[1], other[1]),
+                    max(rect[2], other[2]),
+                    max(rect[3], other[3]),
+                )
+                break
+        else:
+            merged.append(rect)
+    return merged
 
 
 def _union_dirty_rect(
@@ -1298,7 +1349,27 @@ def _copy_premultiplied_rects(
 ) -> None:
     """Premultiply only drawn rectangles into a zeroed top-down BGRA DIB buffer."""
     stride = width * 4
-    for x0, y0, x1, y1 in _normalized_dirty_rects(rects, width, height):
+    normalized = _normalized_dirty_rects(rects, width, height)
+    if len(normalized) >= 40:
+        whole = image.convert("RGBa").tobytes("raw", "BGRa")
+        for x0, y0, x1, y1 in normalized:
+            row_bytes = (x1 - x0) * 4
+            if row_bytes == stride:
+                ctypes.memmove(
+                    destination + y0 * stride,
+                    whole[y0 * stride:y1 * stride],
+                    (y1 - y0) * stride,
+                )
+                continue
+            for y in range(y0, y1):
+                source_offset = y * stride + x0 * 4
+                ctypes.memmove(
+                    destination + y * stride + x0 * 4,
+                    whole[source_offset:source_offset + row_bytes],
+                    row_bytes,
+                )
+        return
+    for x0, y0, x1, y1 in normalized:
         raw = image.crop((x0, y0, x1, y1)).convert("RGBa").tobytes("raw", "BGRa")
         row_bytes = (x1 - x0) * 4
         if row_bytes == stride:
@@ -1491,6 +1562,7 @@ class OverlayWindow:
         self._render_canvas: Image.Image | None = None
         self._render_dirty: list[tuple[int, int, int, int]] = []
         self._render_signature = None
+        self._last_render_key = None
         self._layout_state: dict = {}
         self._thread = threading.Thread(target=self._run, name="cotw-overlay-window", daemon=True)
         self._thread.start()
@@ -1615,6 +1687,29 @@ class OverlayWindow:
         snapshot, config, width, height, x, y = payload
         if width <= 0 or height <= 0:
             return
+        geometry = (x, y, width, height)
+        has_rainbow = any(getattr(animal, "grade", "") == "珍禽异兽" for animal in snapshot.animals)
+        frame_key = (
+            geometry,
+            snapshot.animals,
+            snapshot.camera,
+            snapshot.matrix,
+            snapshot.layout,
+            snapshot.scoped,
+            snapshot.proj_x,
+            snapshot.proj_y,
+            snapshot.zoom_ratio,
+            int(float(getattr(snapshot, "timestamp", 0.0)) * 8) if has_rainbow else None,
+            config,
+        )
+        if (
+            frame_key == self._last_render_key
+            and self._visible
+            and self._geometry == geometry
+            and self._render_canvas is not None
+        ):
+            return
+        self._last_render_key = frame_key
         if (
             self._indirect_supported
             and not self._indirect_ulw

@@ -9,7 +9,7 @@ import sys
 from dataclasses import asdict, dataclass, fields
 
 APP_NAME = "COTW-ESP"
-APP_VERSION = "2.5"
+APP_VERSION = "2.5fix"
 GAME_EXE = "theHunterCotW_F.exe"
 BUILTIN_GAME_VERSION = "3413561"
 BUILTIN_ARCHIVES_VERSION = "3412188"
@@ -140,7 +140,7 @@ class Config:
     manual_fov: float = 60.0
     target_fps: int = DEFAULT_TARGET_FPS
     window_topmost: bool = False
-    show_status_window: bool = True
+    show_status_window: bool = False
 
     @property
     def frame_interval(self) -> float:

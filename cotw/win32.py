@@ -113,6 +113,17 @@ kernel32.ReadProcessMemory.argtypes = [
 kernel32.ReadProcessMemory.restype = wt.BOOL
 kernel32.CloseHandle.argtypes = [wt.HANDLE]
 kernel32.CloseHandle.restype = wt.BOOL
+shell32 = ctypes.WinDLL("shell32", use_last_error=True)
+shell32.IsUserAnAdmin.restype = wt.BOOL
+shell32.ShellExecuteW.argtypes = [
+    wt.HWND,
+    wt.LPCWSTR,
+    wt.LPCWSTR,
+    wt.LPCWSTR,
+    wt.LPCWSTR,
+    ctypes.c_int,
+]
+shell32.ShellExecuteW.restype = wt.HINSTANCE
 kernel32.QueryFullProcessImageNameW.argtypes = [
     wt.HANDLE,
     wt.DWORD,
@@ -222,6 +233,51 @@ def process_alive(pid: int) -> bool:
         return kernel32.WaitForSingleObject(handle, 0) == 0x102  # WAIT_TIMEOUT
     finally:
         kernel32.CloseHandle(handle)
+
+
+def is_user_admin() -> bool:
+    try:
+        return bool(shell32.IsUserAnAdmin())
+    except OSError:
+        return False
+
+
+def requires_admin_restart(exc: BaseException) -> bool:
+    """判断异常是否属于可通过管理员重启解决的权限错误。"""
+    if isinstance(exc, PermissionError):
+        return True
+    if isinstance(exc, OSError) and getattr(exc, "winerror", None) in (5, 1314):
+        return True
+    text = str(exc).lower()
+    return any(
+        marker in text
+        for marker in (
+            "错误码 5",
+            "错误码 1314",
+            "access is denied",
+            "access denied",
+            "拒绝访问",
+            "需要管理员",
+            "以管理员身份",
+        )
+    )
+
+
+def relaunch_as_admin(
+    executable: str,
+    parameters: str,
+    working_directory: str,
+) -> bool:
+    """通过 Windows UAC 请求以管理员身份启动程序。"""
+    result = shell32.ShellExecuteW(
+        None,
+        "runas",
+        executable,
+        parameters,
+        working_directory,
+        1,
+    )
+    return int(result) > 32
 
 
 kernel32.WaitForSingleObject.argtypes = [wt.HANDLE, wt.DWORD]
@@ -375,6 +431,7 @@ class ProcessMemory:
 
     def __init__(self, pid: int):
         self.pid = pid
+        self._read_buffer = None
         # Deliberately no PROCESS_VM_WRITE / PROCESS_VM_OPERATION and no
         # PROCESS_CREATE_THREAD. This handle can only query and read.
         self.handle = kernel32.OpenProcess(
@@ -438,7 +495,10 @@ class ProcessMemory:
     def read(self, address: int, size: int) -> bytes:
         if not (0x10000 <= address <= 0x7FFFFFFFFFFF) or not (0 < size <= 1 << 20):
             raise ReadError(f"非法读取范围 {address:#x} + {size:#x}")
-        buffer = ctypes.create_string_buffer(size)
+        buffer = self._read_buffer
+        if buffer is None or len(buffer) < size:
+            buffer = ctypes.create_string_buffer(size)
+            self._read_buffer = buffer
         got = ctypes.c_size_t(0)
         if not kernel32.ReadProcessMemory(
             self.handle,
@@ -451,7 +511,7 @@ class ProcessMemory:
                 f"ReadProcessMemory 失败 {address:#x} + {size:#x}，"
                 f"错误码 {ctypes.get_last_error()}"
             )
-        return buffer.raw
+        return buffer.raw[:size]
 
     def try_read(self, address: int, size: int) -> bytes | None:
         try:

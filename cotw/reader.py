@@ -5,6 +5,7 @@ import math
 import struct
 import time
 from dataclasses import dataclass, field, replace
+from functools import lru_cache
 from typing import Iterable
 
 from .animal_model import AnimalDataSource
@@ -294,6 +295,17 @@ def probe_world(
 def _entity_field_ranges(
     requirements: ReadRequirements, offsets: dict
 ) -> list[tuple[int, int]]:
+    return list(
+        _entity_field_ranges_cached(requirements, tuple(sorted(offsets.items())))
+    )
+
+
+@lru_cache(maxsize=64)
+def _entity_field_ranges_cached(
+    requirements: ReadRequirements,
+    offset_items: tuple[tuple[str, int], ...],
+) -> tuple[tuple[int, int], ...]:
+    offsets = dict(offset_items)
     required = [(int(offsets["entity_anchor_link"]), 8)]
     forbidden: list[tuple[int, int]] = []
     fields = (
@@ -333,7 +345,7 @@ def _entity_field_ranges(
             current_start, current_end = start, end
     if current_start is not None:
         batches.append((current_start, current_end))
-    return batches
+    return tuple(batches)
 
 
 def _parse_animal(

@@ -3,6 +3,7 @@ from __future__ import annotations
 import math
 import os
 import queue
+import subprocess
 import sys
 import threading
 import time
@@ -80,6 +81,7 @@ from cotw.theme import (
     DANGER,
     LINK,
     MUTED,
+    PANEL,
     RAINBOW_COLORS,
     RAINBOW_INTERVAL_MS,
     RoundedButton,
@@ -106,8 +108,11 @@ from cotw.win32 import (
     find_process,
     foreground_pid,
     is_fullscreen_window,
+    is_user_admin,
     key_down,
     process_alive,
+    relaunch_as_admin,
+    requires_admin_restart,
     window_belongs_to_process,
     end_high_resolution_timers,
     start_high_resolution_timers,
@@ -117,8 +122,9 @@ SNAPSHOT_MAX_AGE_SECONDS = 0.5
 SYSTEM_POLL_INTERVAL = 2.0
 HOTKEY_POLL_INTERVAL = 0.1
 CONFIG_SYNC_INTERVAL = 0.1
-UI_POLL_INTERVAL_MS = 8
-WINDOW_TRACK_INTERVAL_MS = 250
+UI_POLL_INTERVAL_MS = 16
+STATUS_POLL_INTERVAL_MS = 100
+WINDOW_TRACK_INTERVAL_MS = 500
 
 
 def version_bundle_matches(
@@ -146,6 +152,21 @@ def snapshot_is_fresh(
 ) -> bool:
     """Return whether the latest received snapshot may still be displayed."""
     return received_at is not None and 0.0 <= now - received_at <= max_age
+
+
+def snapshot_motion_key(snapshot: Snapshot | None) -> tuple | None:
+    if snapshot is None:
+        return None
+    return (
+        snapshot.animals,
+        snapshot.camera,
+        snapshot.matrix,
+        snapshot.layout,
+        snapshot.scoped,
+        snapshot.proj_x,
+        snapshot.proj_y,
+        snapshot.zoom_ratio,
+    )
 
 
 def _read_requirements(config: Config) -> ReadRequirements:
@@ -211,6 +232,7 @@ class Engine(threading.Thread):
             if calibration_cache is not None
             else BUILTIN_ARCHIVES_VERSION
         )
+        self.admin_restart_required = False
         self.game_version = ""
         self.archives_version = ""
         self.stop_event = threading.Event()
@@ -227,6 +249,8 @@ class Engine(threading.Thread):
         self._last_known_attempt = -10.0
         self._last_alive_check = -10.0
         self._last_hotkey_poll = -10.0
+        self._last_motion_key: tuple | None = None
+        self._idle_frames = 0
         self.active = False
         self._reset_cache_on_activate = False
         self._f8_down = False
@@ -236,31 +260,27 @@ class Engine(threading.Thread):
         self._metrics_lock = threading.Lock()
         self._performance: dict[str, float] = {}
         self._perf_window_start: float | None = None
-        self._perf_window_cpu: float | None = None
-        self._perf_window_thread_cpu: float | None = None
         self._perf_frames = 0
         self._perf_read_total = 0.0
-        self._perf_read_max = 0.0
 
     def _status(self, text: str) -> None:
         if text != self._last_status:
             self._last_status = text
             self.status_q.put(text)
 
+    def _note_permission_error(self, exc: BaseException) -> None:
+        if not is_user_admin() and requires_admin_restart(exc):
+            self.admin_restart_required = True
+
     def _reset_performance(self) -> None:
         with self._metrics_lock:
             self._performance = {}
             self._perf_frames = 0
             self._perf_read_total = 0.0
-            self._perf_read_max = 0.0
             if self.active:
                 self._perf_window_start = time.monotonic()
-                self._perf_window_cpu = time.process_time()
-                self._perf_window_thread_cpu = time.thread_time()
             else:
                 self._perf_window_start = None
-                self._perf_window_cpu = None
-                self._perf_window_thread_cpu = None
 
     def performance_metrics(self) -> dict[str, float]:
         with self._metrics_lock:
@@ -271,47 +291,26 @@ class Engine(threading.Thread):
         with self._metrics_lock:
             if self._perf_window_start is None:
                 self._perf_window_start = now
-                self._perf_window_cpu = time.process_time()
-                self._perf_window_thread_cpu = time.thread_time()
             self._perf_frames += 1
             self._perf_read_total += elapsed
-            self._perf_read_max = max(self._perf_read_max, elapsed)
             wall = now - self._perf_window_start
             if wall < 1.0 or self._perf_frames == 0:
                 return
-            cpu_now = time.process_time()
-            thread_cpu_now = time.thread_time()
             frames = self._perf_frames
             average_read_ms = self._perf_read_total / frames * 1000.0
-            cpu_percent = (
-                (cpu_now - self._perf_window_cpu) / wall * 100.0
-                if self._perf_window_cpu is not None
-                else 0.0
-            )
-            thread_cpu_percent = (
-                (thread_cpu_now - self._perf_window_thread_cpu) / wall * 100.0
-                if self._perf_window_thread_cpu is not None
-                else 0.0
-            )
+            frame_budget_ms = 1000.0 / max(1.0, float(self.config.target_fps))
             self._performance = {
-                "fps": frames / wall,
-                "target_fps": float(self.config.target_fps),
                 "average_read_ms": average_read_ms,
-                "max_read_ms": self._perf_read_max * 1000.0,
-                "cpu_percent": cpu_percent,
-                "thread_cpu_percent": thread_cpu_percent,
-                "frames": float(frames),
-                "wall_seconds": wall,
+                "frame_occupancy_percent": (
+                    average_read_ms / frame_budget_ms * 100.0
+                ),
             }
             self._perf_window_start = now
-            self._perf_window_cpu = cpu_now
-            self._perf_window_thread_cpu = thread_cpu_now
             self._perf_frames = 0
             self._perf_read_total = 0.0
-            self._perf_read_max = 0.0
 
     def request_task(self, task: str) -> bool:
-        if task not in ("connect", "calibrate", "fur", "scoring", "data_update"):
+        if task not in ("connect", "calibrate", "fur", "scoring"):
             return False
         with self._task_lock:
             if self._pending_task is not None or self._task_running:
@@ -359,13 +358,6 @@ class Engine(threading.Thread):
                     self._status("读取失败：游戏未连接。")
                 else:
                     self._read_scoring_data()
-            elif task == "data_update":
-                if not self.attached or self.pm is None:
-                    self._status("读取失败：游戏未连接。")
-                else:
-                    self._read_scoring_data()
-                    self._read_fur_data()
-                    self._read_antler_data()
         finally:
             with self._task_lock:
                 self._task_running = False
@@ -381,6 +373,8 @@ class Engine(threading.Thread):
             return
         if active:
             self._reset_cache_on_activate = True
+            self._last_motion_key = None
+            self._idle_frames = 0
         self.active = active
         self._reset_performance()
 
@@ -395,6 +389,8 @@ class Engine(threading.Thread):
         self.attached = False
         self._animals_seen = False
         self._last_alive_check = -10.0
+        self._last_motion_key = None
+        self._idle_frames = 0
         self.read_cache.clear()
         reset_frame_cache()
         self._reset_performance()
@@ -413,6 +409,7 @@ class Engine(threading.Thread):
             self._read_game_versions()
             return True
         except (ReadError, OSError) as exc:
+            self._note_permission_error(exc)
             self._status(f"附加失败：{exc}")
             self.attached = False
             return False
@@ -423,6 +420,7 @@ class Engine(threading.Thread):
         try:
             version = read_game_version(self.pm.image_path)
         except (GameDataError, OSError) as exc:
+            self._note_permission_error(exc)
             self.game_version = ""
             self.archives_version = ""
             self._status(f"游戏版本读取失败：{exc}")
@@ -509,6 +507,7 @@ class Engine(threading.Thread):
                     requirements=requirements,
                 )
             except (ReadError, OSError) as exc:
+                self._note_permission_error(exc)
                 self._status(f"读取失败：{exc}")
                 self._detach()
                 continue
@@ -521,9 +520,18 @@ class Engine(threading.Thread):
                 elif not self._animals_seen:
                     self._status("已连接，等待动物进入检测范围…")
 
+            motion_key = snapshot_motion_key(snapshot)
+            if motion_key == self._last_motion_key:
+                self._idle_frames += 1
+            else:
+                self._last_motion_key = motion_key
+                self._idle_frames = 0
             elapsed = time.monotonic() - started
             self._record_performance(elapsed)
-            wait = frame_interval - elapsed
+            wait_interval = frame_interval
+            if self._idle_frames >= 10:
+                wait_interval = max(wait_interval, 1.0 / 30.0)
+            wait = wait_interval - elapsed
             if wait > 0.0:
                 self.stop_event.wait(wait)
 
@@ -552,6 +560,7 @@ class Engine(threading.Thread):
                 failure = str(exc)
                 continue
             except (CalibrationError, ReadError, OSError) as exc:
+                self._note_permission_error(exc)
                 failure = f"读取失败：{exc}"
                 continue
             self.offsets = result.offsets
@@ -608,6 +617,7 @@ class Engine(threading.Thread):
             ReadError,
             OSError,
         ) as exc:
+            self._note_permission_error(exc)
             self._status(f"校准失败：{exc}")
             return False
         self.offsets = result.offsets
@@ -662,6 +672,7 @@ class Engine(threading.Thread):
                 REFERENCE_NAME_TABLE_PATH,
             )
         except Exception as exc:
+            self._note_permission_error(exc)
             self._status(f"皮毛数据读取失败：{exc}")
             self._record_data_status("fur", ok=False, error=str(exc))
             return False
@@ -681,6 +692,7 @@ class Engine(threading.Thread):
                 REFERENCE_NAME_TABLE_PATH,
             )
         except Exception as exc:
+            self._note_permission_error(exc)
             self._status(f"体重和评分范围读取失败：{exc}")
             self._record_data_status("scoring", ok=False, error=str(exc))
             return False
@@ -724,6 +736,7 @@ class Engine(threading.Thread):
             OSError,
             ValueError,
         ) as exc:
+            self._note_permission_error(exc)
             self._status(f"角形数据生成失败：{exc}")
             self._record_data_status("antler", ok=False, error=str(exc))
             return False
@@ -902,6 +915,7 @@ class App:
         self._last_config_sync = -10.0
         self._last_draw_error = ""
         self._last_performance_poll = -10.0
+        self._last_status_poll = -10.0
         self._last_performance_text = ""
         self._saved_config = asdict(self.config)
         self._config_save_job: str | None = None
@@ -996,18 +1010,18 @@ class App:
             foreground=MUTED,
         )
         self.read_state_label.pack(side="left", padx=(12, 0))
-        ttk.Label(
-            summary_row,
-            textvariable=self.count_var,
-            foreground=TEXT,
-            font=("Microsoft YaHei UI", 10, "bold"),
-        ).pack(side="right")
 
         count_row = ttk.Frame(status_box)
         count_row.pack(fill="x", pady=(4, 0))
+        ttk.Label(
+            count_row,
+            textvariable=self.count_var,
+            foreground=TEXT,
+            font=("Microsoft YaHei UI", 9, "bold"),
+        ).pack(side="left", padx=(0, 12))
         self.grade_count_vars: dict[str, tk.StringVar] = {}
         self.grade_count_labels: dict[str, ttk.Label] = {}
-        for grade in ("无", "铜", "银", "金", "钻"):
+        for grade in ("铜", "银", "金", "钻"):
             value_var = tk.StringVar(value=f"{grade} 0")
             self.grade_count_vars[grade] = value_var
             label = ttk.Label(
@@ -1016,11 +1030,16 @@ class App:
                 foreground=_grade_hex(grade),
                 font=("Microsoft YaHei UI", 9),
             )
-            if grade == "无":
-                label.configure(width=6, anchor="w")
             label.pack(side="left", padx=(0, 12))
             self.grade_count_labels[grade] = label
         self.great_one_count_var = tk.StringVar(value="奇珍 0")
+        self.great_one_count_label = ttk.Label(
+            count_row,
+            textvariable=self.great_one_count_var,
+            foreground=_grade_hex("钻"),
+            font=("Microsoft YaHei UI", 9),
+        )
+        self._great_one_count_packed = False
         self._great_one_present = False
         self._rainbow_job: str | None = None
         self._rainbow_phase = 0
@@ -1042,6 +1061,9 @@ class App:
         self.version_row = version_row
         self.version_status_var = tk.StringVar(value="版本：未确认")
         self.data_status_var = tk.StringVar(value="数据：未读取")
+        self.performance_metrics_var = tk.StringVar(
+            value="实测性能：等待读取…"
+        )
         self.version_status_label = ttk.Label(
             version_row,
             textvariable=self.version_status_var,
@@ -1056,6 +1078,12 @@ class App:
             font=("Microsoft YaHei UI", 9),
         )
         self.data_status_label.pack(side="left", padx=(18, 0))
+        ttk.Label(
+            version_row,
+            textvariable=self.performance_metrics_var,
+            foreground=SECONDARY,
+            font=("Microsoft YaHei UI", 9),
+        ).pack(side="left", padx=(18, 0))
         self.fullscreen_var = tk.StringVar(value="")
         self.fullscreen_label = ttk.Label(
             status_box,
@@ -1065,49 +1093,55 @@ class App:
             wraplength=520,
             justify="left",
         )
+        self.admin_restart_button = RoundedButton(
+            status_box,
+            text="以管理员身份重新启动",
+            command=self._restart_as_admin,
+        )
+        self._admin_restart_visible = False
 
         buttons = ttk.Frame(outer)
         buttons.pack(fill="x", pady=(22, 1))
-        buttons.columnconfigure(0, weight=2, uniform="button")
-        buttons.columnconfigure(1, weight=2, uniform="button")
-        buttons.columnconfigure(2, weight=1, uniform="button")
+        buttons.columnconfigure(0, weight=19)
+        buttons.columnconfigure(1, weight=31, uniform="button")
+        buttons.columnconfigure(2, weight=31, uniform="button")
+        buttons.columnconfigure(3, weight=19)
         self.reconnect_button = RoundedButton(
             buttons,
             text="重新连接游戏（只读）",
             command=self._start_connect,
         )
-        self.reconnect_button.grid(row=0, column=0, sticky="ew", padx=(0, 4))
+        self.reconnect_button.grid(row=0, column=1, sticky="ew", padx=(0, 4))
         self.calibrate_button = RoundedButton(
             buttons,
             text=f"校准当前版本（{self.engine.adapted_game_version}）",
             command=self._start_calibrate,
         )
         self.calibrate_button.grid(
-            row=0, column=1, sticky="ew", padx=(4, 4)
-        )
-        self.data_button = RoundedButton(
-            buttons,
-            text="读取游戏数据",
-            command=self._start_data_update,
-        )
-        self.data_button.grid(
-            row=0,
-            column=2,
-            sticky="ew",
-            padx=(4, 0),
+            row=0, column=2, sticky="ew", padx=(4, 0)
         )
 
-        self.extract_progress_row = ttk.Frame(outer)
-        self.extract_progress_label = ttk.Label(
-            self.extract_progress_row, text="", foreground=SECONDARY
-        )
-        self.extract_progress_label.pack(side="left")
+        self.extract_progress_row = ttk.Frame(status_box)
         self.extract_progress_bar = ttk.Progressbar(
             self.extract_progress_row,
             mode="indeterminate",
             length=150,
         )
-        self.extract_progress_bar.pack(side="right")
+        self.extract_progress_bar.pack(side="left", padx=(0, 8))
+        self.extract_progress_label = ttk.Label(
+            self.extract_progress_row, text="", foreground=SECONDARY
+        )
+        default_font = tkfont.nametofont("TkDefaultFont")
+        font_family = default_font.actual("family")
+        font_size = int(default_font.actual("size"))
+        self._extract_progress_normal_font = (font_family, font_size)
+        self._extract_progress_calibration_font = (
+            font_family,
+            font_size + 1,
+            "bold",
+        )
+        self.extract_progress_label.configure(font=self._extract_progress_normal_font)
+        self.extract_progress_label.pack(side="left")
 
         self.display_section = _CollapsibleSection(outer, "显示内容", expanded=True)
         self.display_section.pack(fill="x")
@@ -1183,7 +1217,7 @@ class App:
             0,
             3,
             self.status_window_var,
-            "置顶状态窗",
+            "显示状态窗",
             command=self._on_status_window_toggle,
         )
         add_separator(1)
@@ -1207,6 +1241,8 @@ class App:
         value_mode_row.grid(
             row=6, column=3, columnspan=2, sticky="w", pady=(3, 1)
         )
+        value_mode_row.configure(width=170, height=26)
+        value_mode_row.pack_propagate(False)
         self.numeric_value_switch = ToggleSwitch(
             value_mode_row,
             text="",
@@ -1214,14 +1250,26 @@ class App:
             command=self._on_numeric_value_toggle,
         )
         self.numeric_value_switch.pack(side="left")
-        self.numeric_value_var = tk.StringVar(
-            value="数值" if self.show_numeric_values.get() else "百分比"
-        )
-        ttk.Label(
+        self.percent_mode_label = tk.Label(
             value_mode_row,
-            textvariable=self.numeric_value_var,
-            foreground=SECONDARY,
-        ).pack(side="left", padx=(6, 0))
+            text="百分比",
+            bg=PANEL,
+        )
+        self.percent_mode_label.pack(side="left", padx=(6, 0))
+        tk.Label(
+            value_mode_row,
+            text="/",
+            foreground=MUTED,
+            font=("Microsoft YaHei UI", 9),
+            bg=PANEL,
+        ).pack(side="left", padx=(4, 4))
+        self.numeric_mode_label = tk.Label(
+            value_mode_row,
+            text="数值",
+            bg=PANEL,
+        )
+        self.numeric_mode_label.pack(side="left")
+        self._on_numeric_value_toggle()
         self.percent_legend_row = ttk.Frame(display)
         self.percent_legend_row.grid(
             row=7, column=1, columnspan=3, sticky="w", padx=(0, 8), pady=(2, 2)
@@ -1440,24 +1488,6 @@ class App:
         if not self.show_birds.get():
             self.bird_realtime_scale.state(["disabled"])
             self.bird_warm_scale.state(["disabled"])
-        self.performance_metrics_var = tk.StringVar(
-            value="实测性能：等待读取…"
-        )
-        ttk.Label(counts, text="实测性能").grid(
-            row=5, column=0, sticky="w", padx=(0, 8), pady=(8, 0)
-        )
-        ttk.Label(
-            counts,
-            textvariable=self.performance_metrics_var,
-            foreground=SECONDARY,
-            wraplength=440,
-        ).grid(
-            row=5,
-            column=1,
-            columnspan=3,
-            sticky="w",
-            pady=(8, 0),
-        )
 
         self.style_summary_var = tk.StringVar()
         self.style_section = _CollapsibleSection(
@@ -1797,8 +1827,14 @@ class App:
             self.status_window.set_visible(bool(self.status_window_var.get()))
 
     def _on_numeric_value_toggle(self) -> None:
-        self.numeric_value_var.set(
-            "数值" if bool(self.show_numeric_values.get()) else "百分比"
+        numeric = bool(self.show_numeric_values.get())
+        self.numeric_mode_label.configure(
+            font=("Microsoft YaHei UI", 9 if numeric else 8),
+            fg=TEXT if numeric else MUTED,
+        )
+        self.percent_mode_label.configure(
+            font=("Microsoft YaHei UI", 9 if not numeric else 8),
+            fg=TEXT if not numeric else MUTED,
         )
 
     def _sync_config(self) -> None:
@@ -1861,12 +1897,8 @@ class App:
         for button in (
             self.reconnect_button,
             self.calibrate_button,
-            self.data_button,
         ):
             button.state(state)
-
-    def _start_data_update(self) -> None:
-        self._start_task("data_update")
 
     def _start_connect(self) -> None:
         self._start_task("connect")
@@ -1897,11 +1929,17 @@ class App:
             "calibrate": "正在校准并读取数据，请稍候…",
             "fur": "正在读取皮毛数据，请稍候…",
             "scoring": "正在读取体重和评分范围，请稍候…",
-            "data_update": "正在读取游戏数据，请稍候…",
         }[task]
         self.extract_progress_label.configure(text=message)
+        self.extract_progress_label.configure(
+            font=(
+                self._extract_progress_calibration_font
+                if task == "calibrate"
+                else self._extract_progress_normal_font
+            )
+        )
         self.extract_progress_row.pack(
-            fill="x", pady=(0, 6), before=self.display_section
+            fill="x", pady=(3, 0), before=self.version_row
         )
         self.extract_progress_bar.start(12)
         self._set_task_buttons(False)
@@ -1912,7 +1950,9 @@ class App:
         self._task_name = ""
         self.extract_progress_bar.stop()
         self.extract_progress_row.pack_forget()
-        self.extract_progress_label.configure(text="")
+        self.extract_progress_label.configure(
+            text="", font=self._extract_progress_normal_font
+        )
         self._task_cooldown_until = time.monotonic() + 1.0
         self._data_status = load_data_status()
         self._refresh_version_ui()
@@ -1974,6 +2014,26 @@ class App:
         if not opened:
             print("打开开源地址失败：未找到可用浏览器", file=sys.stderr)
         return "break"
+
+    def _restart_as_admin(self) -> None:
+        if self._closing:
+            return
+        try:
+            if getattr(sys, "frozen", False):
+                executable = sys.executable
+                arguments = list(sys.argv[1:])
+                working_directory = os.path.dirname(sys.executable)
+            else:
+                executable = sys.executable
+                arguments = [str(Path(sys.argv[0]).resolve()), *sys.argv[1:]]
+                working_directory = str(Path(sys.argv[0]).resolve().parent)
+            parameters = subprocess.list2cmdline(arguments)
+            if relaunch_as_admin(executable, parameters, working_directory):
+                self.quit()
+            else:
+                self.status_var.set("以管理员身份启动被取消或失败。")
+        except (OSError, ValueError) as exc:
+            self.status_var.set(f"以管理员身份启动失败：{exc}")
 
     def _on_birds_toggle(self) -> None:
         state = "!disabled" if self.show_birds.get() else "disabled"
@@ -2043,6 +2103,9 @@ class App:
                 self.status_var.set(self.status_q.get_nowait())
             except queue.Empty:
                 break
+        if self.engine.admin_restart_required and not self._admin_restart_visible:
+            self.admin_restart_button.pack(fill="x", pady=(6, 0))
+            self._admin_restart_visible = True
         while True:
             try:
                 self.snapshot = self.frames_q.get_nowait()
@@ -2066,7 +2129,9 @@ class App:
             self._next_draw = max(self._next_draw + frame_interval, after + 0.001)
             if self._next_draw < after - frame_interval:
                 self._next_draw = after + frame_interval
-        self._refresh_runtime_status()
+        if now - self._last_status_poll >= STATUS_POLL_INTERVAL_MS / 1000.0:
+            self._last_status_poll = now
+            self._refresh_runtime_status()
         if not self._closing:
             self.root.after(UI_POLL_INTERVAL_MS, self._poll)
 
@@ -2108,11 +2173,9 @@ class App:
         active: bool,
     ) -> None:
         now = time.monotonic()
-        if now - self._last_performance_poll < 0.5:
+        if now - self._last_performance_poll < 1.0:
             return
         self._last_performance_poll = now
-        if not self.performance_section._expanded:
-            return
         metrics = self.engine.performance_metrics()
         if not attached:
             text = "实测性能：未连接"
@@ -2122,10 +2185,8 @@ class App:
             text = "实测性能：等待读取…"
         else:
             text = (
-                f"实测 {metrics['fps']:.0f}/{metrics['target_fps']:.0f} FPS"
-                f" · 读取 {metrics['average_read_ms']:.2f} ms"
-                f" · 最大 {metrics['max_read_ms']:.2f} ms"
-                f" · CPU {metrics['cpu_percent']:.1f}%"
+                f"实测性能：读取 {metrics['average_read_ms']:.2f} ms"
+                f" · 帧占用 {metrics['frame_occupancy_percent']:.1f}%"
             )
         if text != self._last_performance_text:
             self._last_performance_text = text
@@ -2148,16 +2209,21 @@ class App:
         self._last_status_counts = key
         self.count_var.set(f"范围内动物：{total}")
         for grade in grades:
-            if grade == "无" and great_one:
-                self.grade_count_vars[grade].set(f"奇珍 {great_one}")
-            else:
+            if grade in self.grade_count_vars:
                 self.grade_count_vars[grade].set(f"{grade} {counts[grade]}")
         self.great_one_count_var.set(f"奇珍 {great_one}")
+        if great_one:
+            if not self._great_one_count_packed:
+                self.great_one_count_label.pack(side="left", padx=(0, 12))
+                self._great_one_count_packed = True
+        elif self._great_one_count_packed:
+            self.great_one_count_label.pack_forget()
+            self._great_one_count_packed = False
         self._set_great_one_animation(great_one > 0)
 
     def _set_great_one_animation(self, active: bool) -> None:
         self._great_one_present = active
-        label = self.grade_count_labels["无"]
+        label = self.great_one_count_label
         if active:
             if self._rainbow_job is None:
                 self._rainbow_phase = 0
@@ -2173,13 +2239,13 @@ class App:
             self.root.after_cancel(self._rainbow_job)
             self._rainbow_job = None
         self._rainbow_phase = 0
-        label.configure(foreground=_grade_hex("无"))
+        label.configure(foreground=_grade_hex("钻"))
 
     def _animate_rainbow(self) -> None:
         self._rainbow_job = None
         if self._closing or not self._great_one_present:
             return
-        label = self.grade_count_labels["无"]
+        label = self.great_one_count_label
         label.configure(
             foreground=RAINBOW_COLORS[
                 self._rainbow_phase % len(RAINBOW_COLORS)

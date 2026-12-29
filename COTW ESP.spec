@@ -29,7 +29,7 @@ exe = EXE(
     a.binaries,
     a.datas,
     [],
-    name='COTW-ESP 实时雷达 2.5',
+    name='COTW-ESP 实时雷达 2.5fix',
     debug=False,
     bootloader_ignore_signals=False,
     strip=False,
